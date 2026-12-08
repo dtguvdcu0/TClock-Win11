@@ -249,20 +249,31 @@ static __inline COLORREF tbe_sample_strip(HDC screen, HWND window, HWND taskbar,
 }
 
 // Attached overlays leave the native/clock border visible; floating clocks do not call this.
-static __inline void tbe_clear_strip(RGBQUAD* pixels, LONG width, LONG height,
- const RECT* bounds, HWND taskbar, BOOL topDown)
+static __inline RECT tbe_get_cut(const RECT* bounds, HWND taskbar)
 {
- RECT task, strip, cut, bitmap = {0, 0, width, height};
+ RECT task, strip, cut = {0, 0, 0, 0};
  MONITORINFO monitor = { sizeof(monitor) };
- if (!pixels || !taskbar || !GetWindowRect(taskbar, &task) ||
-     !GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST), &monitor) ||
-     !tbe_get_strip(&task, &monitor.rcMonitor, &strip) || !IntersectRect(&cut, bounds, &strip)) return;
- OffsetRect(&cut, -bounds->left, -bounds->top);
- if (!IntersectRect(&cut, &cut, &bitmap)) return;
+ if (taskbar && GetWindowRect(taskbar, &task) &&
+     GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST), &monitor) &&
+     tbe_get_strip(&task, &monitor.rcMonitor, &strip) && IntersectRect(&cut, bounds, &strip))
+  OffsetRect(&cut, -bounds->left, -bounds->top);
+ return cut;
+}
+
+static __inline void tbe_clear_cut(RGBQUAD* pixels, LONG width, LONG height, RECT cut, BOOL topDown)
+{
+ RECT bitmap = {0, 0, width, height};
+ if (!pixels || !IntersectRect(&cut, &cut, &bitmap)) return;
  for (LONG y = cut.top; y < cut.bottom; ++y) {
   LONG row = topDown ? y : height - 1 - y;
   ZeroMemory(pixels + (SIZE_T)row * width + cut.left, (SIZE_T)(cut.right - cut.left) * sizeof(*pixels));
  }
+}
+
+static __inline void tbe_clear_strip(RGBQUAD* pixels, LONG width, LONG height,
+ const RECT* bounds, HWND taskbar, BOOL topDown)
+{
+ tbe_clear_cut(pixels, width, height, tbe_get_cut(bounds, taskbar), topDown);
 }
 
 // Offscreen-only helper: visible surfaces must present a completed frame instead.

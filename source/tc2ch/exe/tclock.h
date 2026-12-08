@@ -113,7 +113,6 @@ int r_strcmp(const char* d, const char* s);
 #define IDTIMER_MAIN        3
 #define IDTIMER_MOUSE       4
 
-#define IDTIMER_CREATE      7
 
 #define IDTIMER_ZOMBIECHECK	5
 

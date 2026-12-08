@@ -17,6 +17,7 @@ int flp_get_height(int heightDip, int cross, UINT dpi, BOOL vertical, BOOL stack
 BOOL flp_render(FLP_CONTEXT* context, int height, BOOL vertical, BOOL seconds, BOOL colon,
     const SYSTEMTIME* time, ULONGLONG tick, BOOL animate, int duration);
 BOOL flp_is_active(const FLP_CONTEXT* context);
+ULONGLONG flp_get_revision(const FLP_CONTEXT* context);
 const BYTE* flp_get_pixels(const FLP_CONTEXT* context, SIZE* size);
 void flp_draw(const FLP_CONTEXT* context, HDC dc, int x, int y);
 void flp_blend(const FLP_CONTEXT* context, RGBQUAD* pixels, int width, int height,

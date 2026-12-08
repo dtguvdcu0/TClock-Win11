@@ -12,6 +12,10 @@ struct LED_CONTEXT {
     SIZE size = {};
     std::vector<BYTE> pixels;
     bool ready = false;
+    bool frameValid = false;
+    ULONGLONG revision = 0;
+    int renderedColumns = 0, renderedShift = 0, renderedColor = 0;
+    WCHAR renderedText[LED_TEXT_MAX+1] = {};
     int item = 0, preview = -2;
     ULONGLONG cycle = 0, lastTick = 0;
     double elapsed = 0;
@@ -148,7 +152,7 @@ int led_get_columns(LED_CONTEXT* c,const SYSTEMTIME* time)
 }
 LED_CONTEXT* led_create(void) { return new(std::nothrow) LED_CONTEXT; }
 void led_destroy(LED_CONTEXT* c) { delete c; }
-void led_reset(LED_CONTEXT* c) { if(c){c->ready=false;c->textReady=false;c->item=0;c->cycle=0;c->elapsed=0;c->lastTick=0;} }
+void led_reset(LED_CONTEXT* c) { if(c){c->ready=false;c->textReady=false;c->frameValid=false;c->item=0;c->cycle=0;c->elapsed=0;c->lastTick=0;} }
 BOOL led_take_snapshot(LED_CONTEXT* c,const SYSTEMTIME* time,LED_SNAPSHOT* snapshot)
 {
     if(!c||!time||!snapshot)return FALSE;
@@ -319,16 +323,20 @@ BOOL led_render(LED_CONTEXT* c,SIZE size,const SYSTEMTIME* time,ULONGLONG tick,B
         c->lastTick=tick;LED_FRAME f=led_sample(c,time);
         if(f.count&&c->elapsed>=f.duration){c->elapsed=0;if(++c->item>=f.count){c->item=0;++c->cycle;}f=led_sample(c,time);}
         if(c->preview>=-1&&!animate)f.offset=(c->columns*6-1-((int)wcslen(f.text)*6-1))/2.0;
+        const int cols=c->columns*6-1;double pitch=std::min(size.cx/(cols+4.0),size.cy/11.0),left=(size.cx-cols*pitch)/2,top=(size.cy-7*pitch)/2;
+        // Translate an unchanged dot raster in device pixels; never crossfade adjacent LEDs.
+        const double position=f.effect&&animate?f.offset:std::floor(f.offset+0.5);
+        const int shift=(int)std::floor(position*pitch+0.5);
+        if (c->frameValid && c->size.cx == size.cx && c->size.cy == size.cy &&
+            c->renderedColumns == c->columns && c->renderedShift == shift &&
+            c->renderedColor == f.color && wcscmp(c->renderedText, f.text) == 0) return TRUE;
+        c->frameValid = false;
         c->size=size;c->pixels.assign((size_t)size.cx*size.cy*4,0);
         // Opaque clean frame; no textures or embedded raster assets.
         int radius=c->options.frame?std::max(1,(int)size.cy/12):0;
         for(int y=0;y<size.cy;++y)for(int x=0;x<size.cx;++x){int ex=std::min(x,(int)size.cx-1-x),ey=std::min(y,(int)size.cy-1-y);if(radius&&ex<radius&&ey<radius&&(ex-radius)*(ex-radius)+(ey-radius)*(ey-radius)>radius*radius)continue;
             BYTE* p=c->pixels.data()+((size_t)y*size.cx+x)*4;bool edge=c->options.frame&&(ex==0||ey==0);p[0]=edge?50:16;p[1]=edge?43:12;p[2]=edge?36:9;p[3]=255;
         }
-        const int cols=c->columns*6-1;double pitch=std::min(size.cx/(cols+4.0),size.cy/11.0),left=(size.cx-cols*pitch)/2,top=(size.cy-7*pitch)/2;
-        // Translate an unchanged dot raster in device pixels; never crossfade adjacent LEDs.
-        const double position=f.effect&&animate?f.offset:std::floor(f.offset+0.5);
-        const int shift=(int)std::floor(position*pitch+0.5);
         const int clipLeft=std::max(0,(int)std::ceil(left)),clipRight=std::min((int)size.cx-1,(int)std::ceil(left+cols*pitch)-1);
         COLORREF color=led_colors[f.color];double bright=c->options.brightness/100.0;
         for(int i=0;f.text[i];++i){WCHAR ch=f.text[i];if(ch>=L'a'&&ch<=L'z')ch-=L'a'-L'A';if(ch<32||ch>126)ch=L'?';
@@ -345,6 +353,12 @@ BOOL led_render(LED_CONTEXT* c,SIZE size,const SYSTEMTIME* time,ULONGLONG tick,B
                 }
             }
         }
+        c->renderedColumns = c->columns;
+        c->renderedShift = shift;
+        c->renderedColor = f.color;
+        wcscpy_s(c->renderedText, f.text);
+        c->frameValid = true;
+        ++c->revision;
         return TRUE;
     }catch(...){return FALSE;}
 }
@@ -369,6 +383,11 @@ void led_blend(const LED_CONTEXT* c,RGBQUAD* pixels,int width,int height,int x,i
     int left=std::max(0,std::max((int)clip->left,x)),top=std::max(0,std::max((int)clip->top,y));
     int right=std::min(width,std::min((int)clip->right,x+(int)c->size.cx)),bottom=std::min(height,std::min((int)clip->bottom,y+(int)c->size.cy));
     for(int dy=top;dy<bottom;++dy)for(int dx=left;dx<right;++dx){const BYTE* source=c->pixels.data()+((size_t)(dy-y)*c->size.cx+dx-x)*4;BYTE* target=(BYTE*)(pixels+(size_t)(height-1-dy)*width+dx);unsigned inverse=255-source[3];for(int k=0;k<4;++k)target[k]=(BYTE)(source[k]+(target[k]*inverse+127)/255);}
+}
+
+ULONGLONG led_get_revision(const LED_CONTEXT* context)
+{
+    return context ? context->revision : 0;
 }
 
 const BYTE* led_get_pixels(const LED_CONTEXT* context)

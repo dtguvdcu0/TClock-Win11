@@ -17,6 +17,9 @@ struct ACS_CONTEXT {
     Bitmap* faceCache = nullptr;
     std::vector<BYTE> pixels;
     int diameter = 0;
+    int renderedTime = -1;
+    bool renderedSeconds = false;
+    bool handPrepared[3] = {};
     bool legacy = false;
     Color lineColors[3];
     REAL lineLengths[3] = {}, lineWidths[3] = {};
@@ -132,6 +135,19 @@ void acs_destroy(ACS_CONTEXT* context)
 
 static Status acs_draw_hand(Graphics& graphics, ACS_CONTEXT* context, int hand, REAL angle)
 {
+    Bitmap*& image = context->images[hand+1];
+    if (!context->handPrepared[hand]) {
+        context->handPrepared[hand] = true;
+        if (image->GetPixelFormat() != PixelFormat32bppPARGB) {
+            Bitmap* decoded = image->Clone(0, 0, image->GetWidth(), image->GetHeight(), PixelFormat32bppPARGB);
+            if (decoded && decoded->GetLastStatus() == Ok) {
+                delete image;
+                image = decoded;
+            } else {
+                delete decoded;
+            }
+        }
+    }
     double radians = angle * 3.14159265358979323846 / 180.0;
     REAL scale = context->diameter / 1254.0f * context->scales[hand];
     REAL c = (REAL)cos(radians) * scale, s = (REAL)sin(radians) * scale;
@@ -142,7 +158,7 @@ static Status acs_draw_hand(Graphics& graphics, ACS_CONTEXT* context, int hand, 
         centerX - c * context->pivotX[hand] + s * context->pivotY[hand],
         centerY - s * context->pivotX[hand] - c * context->pivotY[hand]);
     graphics.SetTransform(&transform);
-    Status result = graphics.DrawImage(context->images[hand+1], 0, 0, 1254, 1254);
+    Status result = graphics.DrawImage(image, 0, 0, 1254, 1254);
     graphics.ResetTransform();
     return result;
 }
@@ -150,6 +166,10 @@ static Status acs_draw_hand(Graphics& graphics, ACS_CONTEXT* context, int hand, 
 BOOL acs_render(ACS_CONTEXT* context, int diameter, const SYSTEMTIME* time, BOOL seconds)
 {
     if (!context || !time || diameter < 4 || diameter > 1024) return FALSE;
+    const int handTime = (time->wHour % 12 * 60 + time->wMinute) * 60 + time->wSecond;
+    if (context->diameter == diameter && context->renderedTime == handTime &&
+        context->renderedSeconds == (seconds != FALSE)) return TRUE;
+    context->renderedTime = -1;
     try {
         if (context->diameter != diameter) {
             Bitmap* face = new Bitmap(diameter, diameter, PixelFormat32bppPARGB);
@@ -201,6 +221,8 @@ BOOL acs_render(ACS_CONTEXT* context, int diameter, const SYSTEMTIME* time, BOOL
                     center-length*(REAL)cos(radians)) != Ok) return FALSE;
             }
             graphics.Flush(FlushIntentionSync);
+            context->renderedTime = handTime;
+            context->renderedSeconds = seconds != FALSE;
             return TRUE;
         }
         if (acs_draw_hand(graphics, context, 0, hour * 30) != Ok ||
@@ -214,6 +236,8 @@ BOOL acs_render(ACS_CONTEXT* context, int diameter, const SYSTEMTIME* time, BOOL
             context->centerY-38, 76.0f, 76.0f, UnitPixel) != Ok) return FALSE;
         if (seconds && acs_draw_hand(graphics, context, 2, time->wSecond * 6.0f) != Ok) return FALSE;
         graphics.Flush(FlushIntentionSync);
+        context->renderedTime = handTime;
+        context->renderedSeconds = seconds != FALSE;
         return TRUE;
     } catch (...) { return FALSE; }
 }

@@ -223,7 +223,7 @@ static BOOL wui_sync_localview(void);
 static void wui_drop_localres(void);
 static BOOL wui_make_localres(void);
 static BOOL wui_run_pass(void);
-static void wui_refresh(void);
+static void wui_refresh(BOOL drawing);
 static void wui_reset_host(void);
 static void wui_stop_host(void);
 static void wui_draw_gdi(HDC hdc, SYSTEMTIME* pt, int beat100);
@@ -2186,7 +2186,7 @@ static BOOL g_wuiSideBottom;
 static DWORD g_wuiIniRenderer;
 static BOOL g_wuiIniRendererSet;
 
-static void wui_refresh(void)
+static void wui_refresh(BOOL drawing)
 {
 	int backend;
 
@@ -2239,7 +2239,8 @@ static void wui_refresh(void)
 			g_wuiMode = TC_DISPLAY_BACKEND_WINUI;
 			g_wuiViewMode = TC_DISPLAY_BACKEND_WINUI;
 			g_wuiFallback = FALSE;
-			if (g_wuiRefreshHost) g_wuiRefreshHost();
+			/* Applying the next frame also places and presents the modern host. */
+			if (g_wuiRefreshHost && (!drawing || !g_wuiApplyState)) g_wuiRefreshHost();
 		}
 		else {
 			g_wuiDllLive = FALSE;
@@ -3547,7 +3548,7 @@ static void tc_read_minimal(void)
 	bAdjustTrayWin11SmallTaskbar = (BOOL)GetMyRegLong("Win11", "AdjustWin11IconPosition", 1);
 	SetMyRegLong("Win11", "AdjustWin11IconPosition", bAdjustTrayWin11SmallTaskbar);
 	g_wuiIniValid = FALSE;
-	wui_refresh();
+	wui_refresh(FALSE);
 
 	GetMyRegStr("Format", "Format", fmt_raw, 1024, "mm/dd ddd\\n hh:nn:ss ");
 	BuildMainFormatWrapped(fmt_raw, format, (int)sizeof(format), TRUE, "[tclock.c][ReadDataMinimal]");
@@ -4450,7 +4451,7 @@ static void tc_read_settings(void)
 	SetMyRegLong("Win11", "AdjustWin11IconPosition", bAdjustTrayWin11SmallTaskbar);
 
 	g_wuiIniValid = FALSE;
-	wui_refresh();
+	wui_refresh(FALSE);
 
 
     {
@@ -5233,7 +5234,7 @@ void DrawClock_New(HDC hdc, BOOL b_forceUpdateWin11Notify)
 	SYSTEMTIME t;
 	int beat100 = 0;
 
-	wui_refresh();
+	wui_refresh(hdcClock != NULL);
 
 	//if (bWin11Main && (Win11Type == 2)) {
 	//	GetTaskbarColor_Win11Type2(TRUE);

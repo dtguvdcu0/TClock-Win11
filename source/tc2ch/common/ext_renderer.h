@@ -44,9 +44,10 @@ struct EXT_RENDERER {
     }
 
     bool render(SIZE size, const SYSTEMTIME& time, const ACS_OPTIONS& options,
-        bool stacked, bool animate, ULONGLONG tick) {
+        bool stacked, bool animate, ULONGLONG tick, ULONGLONG& revision, bool& update) {
         if (size.cx < 4 || size.cy < 4 || size.cx > 4096 || size.cy > 4096) return false;
         SIZE natural = size;
+        ULONGLONG current = 0;
         const BYTE* source = nullptr;
         if (analog) {
             int diameter = std::min(1024L, std::min(size.cx, size.cy));
@@ -62,13 +63,18 @@ struct EXT_RENDERER {
             flp_set_base(flip, options.nixieBase);
             if (!flp_render(flip, height, stacked, options.seconds, options.colon,
                 &time, tick, animate, options.flipDuration)) return false;
+            current = flp_get_revision(flip);
             source = flp_get_pixels(flip, &natural);
         } else if (led) {
             if (natural.cy > 2048) { natural.cx = std::max(1, MulDiv(natural.cx, 2048, natural.cy)); natural.cy = 2048; }
             if (!led_render_snapshot(led, natural, tick, animate)) return false;
+            current = led_get_revision(led);
             source = led_get_pixels(led);
         }
         if (!source || natural.cx <= 0 || natural.cy <= 0) return false;
+        update = update || !current || revision != current;
+        if (!update) return true;
+        revision = current;
         pixels.resize(static_cast<size_t>(size.cx) * size.cy * 4);
         if (natural.cx == size.cx && natural.cy == size.cy)
             memcpy(pixels.data(), source, pixels.size());

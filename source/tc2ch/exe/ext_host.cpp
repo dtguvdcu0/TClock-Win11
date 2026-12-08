@@ -47,6 +47,10 @@ struct Clock {
     HWND window = nullptr, cue = nullptr;
     EXT_DETACH_HOME binding = {};
     EXT_RENDERER renderer;
+    TBE_FRAME surface = {};
+    ULONGLONG presentedRevision = 0;
+    RECT presentedCut = {};
+    ~Clock() { tbe_release_frame(&surface); }
     SIZE aspect = {1,1};
     int diameter = 0;
     bool floating = false, drag = false, moved = false, beforeFloating = false;
@@ -248,21 +252,15 @@ bool ext_can_dock(Clock& clock,POINT point) {
     int margin=display?MulDiv(6,display->dpi,96):6;
     InflateRect(&slot,margin,margin);return PtInRect(&slot,point)!=FALSE;
 }
-bool ext_present_pixels(HWND window,const RECT& frame,const BYTE* pixels) {
-    int size=ext_get_width(frame),height=ext_get_height(frame);if(size<4 || size>4096 || height<4 || height>4096)return false;
-    BITMAPINFO info={};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=size;
-    info.bmiHeader.biHeight=-height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
-    void* data=nullptr;HDC dc=CreateCompatibleDC(nullptr);
-    HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
-    bool result=false;
-    if(dc && bitmap && data){
-        HGDIOBJ previous=SelectObject(dc,bitmap);memcpy(data,pixels,static_cast<size_t>(size)*height*4);
-        POINT position={frame.left,frame.top},source={};SIZE dimensions={size,height};
-        BLENDFUNCTION blend={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-        result=UpdateLayeredWindow(window,nullptr,&position,&dimensions,dc,&source,0,&blend,ULW_ALPHA)!=FALSE;
-        SelectObject(dc,previous);
-    }
-    if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);return result;
+bool ext_present_pixels(TBE_FRAME& surface, HWND window, const RECT& frame, const BYTE* pixels) {
+    int width = ext_get_width(frame), height = ext_get_height(frame);
+    if (width < 4 || width > 4096 || height < 4 || height > 4096) return false;
+    if (!tbe_ensure_frame(&surface, width, height) || !GdiFlush()) return false;
+    memcpy(surface.pixels, pixels, static_cast<size_t>(width) * height * 4);
+    POINT position = {frame.left, frame.top}, source = {};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    return UpdateLayeredWindow(window, nullptr, &position, &surface.size,
+        surface.dc, &source, 0, &blend, ULW_ALPHA) != FALSE;
 }
 void ext_hide_cue(Clock& clock) { if(clock.cue)ShowWindow(clock.cue,SW_HIDE); }
 void ext_show_cue(Clock& clock,POINT point) {
@@ -274,7 +272,7 @@ void ext_show_cue(Clock& clock,POINT point) {
     int width=std::min(size,ext_get_width(slot)),height=std::min(size,ext_get_height(slot));
     for(int y=0;y<height;++y)for(int x=0;x<width;++x)if(x<2 || y<2 || x>=width-2 || y>=height-2){
         size_t index=(static_cast<size_t>(y)*size+x)*4;pixels[index]=255;pixels[index+1]=160;pixels[index+2]=40;pixels[index+3]=255;}
-    if(ext_present_pixels(clock.cue,cue,pixels.data())){
+    if(ext_present_pixels(clock.surface,clock.cue,cue,pixels.data())){
         HWND anchor=ext_get_window(clock.binding.anchor);if(!IsWindow(anchor))anchor=ext_get_window(clock.binding.taskbar);
         tbs_sync_order(clock.cue,anchor);
     }
@@ -358,10 +356,42 @@ void ext_watch_order() {
         ext_unwatch_order();OutputDebugStringW(L"TClock: extended-clock order hook unavailable\n");
     }
 }
+bool ext_render_clock(Clock& clock, const RECT& slot, const SYSTEMTIME& time, bool force) {
+    const bool attached = !clock.floating;
+    const int size = ext_get_width(clock.frame), height = ext_get_height(clock.frame);
+    RECT cut = {};
+    if (attached) cut = tbe_get_cut(&clock.frame, ext_get_window(clock.binding.taskbar));
+    bool update = force || clock.dirty || !IsWindowVisible(clock.window) ||
+        !EqualRect(&clock.frame, &clock.lastFrame) || !EqualRect(&cut, &clock.presentedCut);
+    ULONGLONG revision = clock.presentedRevision;
+    if (!clock.renderer.render(SIZE{size,height}, time, ext_options, ext_state->packet.stacked != FALSE,
+        ext_state->packet.animate != FALSE, GetTickCount64(), revision, update)) return false;
+    if (!update) return true;
+    // A new presentation owns a fresh copy of the renderer pixels.
+    std::vector<BYTE>& pixels = clock.renderer.pixels;
+    if(!attached){
+        // Alpha 1 makes transparent corners available as a drag handle.
+        for(size_t i=3;i<pixels.size();i+=4)if(!pixels[i])pixels[i]=1;
+        if(clock.resizeMode)ext_draw_handles(clock,pixels);
+    }
+    if(attached){
+        for(int y=0;y<height;++y)for(int x=0;x<size;++x){POINT point={clock.frame.left+x,clock.frame.top+y};
+            BYTE* pixel=pixels.data()+(static_cast<size_t>(y)*size+x)*4;
+            if(!PtInRect(&slot,point))memset(pixel,0,4);
+            else if(ext_armed && !pixel[3])pixel[3]=1; // Alt also owns transparent digital gaps.
+        }
+        tbe_clear_cut(reinterpret_cast<RGBQUAD*>(pixels.data()),size,height,cut,TRUE);
+    }
+    if (!ext_present_pixels(clock.surface, clock.window, clock.frame, pixels.data())) return false;
+    clock.presentedRevision = revision;
+    clock.presentedCut = cut;
+    return true;
+}
 void ext_update_clock(Clock& clock,bool force=false) {
-    RECT frame,slot;bool attached=!clock.floating;
+    RECT frame,slot = {};bool attached=!clock.floating;
     if(attached){
         if(!ext_get_home(clock,frame,slot)){ShowWindow(clock.window,SW_HIDE);return;}
+        if (!EqualRect(&slot, &clock.homeSlot)) clock.dirty = true;
         clock.frame=frame;clock.homeSlot=slot;
     }
     int size=ext_get_width(clock.frame);
@@ -373,28 +403,7 @@ void ext_update_clock(Clock& clock,bool force=false) {
     if(!FileTimeToLocalFileTime(&utc,&local) || !FileTimeToSystemTime(&local,&time))return;
     bool animated=ext_options.mode==EXT_MODE_LED || ext_options.mode==EXT_MODE_FLIP || ext_options.mode==EXT_MODE_NIXIE;
     if(force || animated || clock.dirty || clock.second!=time.wSecond || clock.diameter!=size || !ext_equal_rect(clock.frame,clock.lastFrame)){
-        if(!clock.renderer.render(SIZE{size,height},time,ext_options,ext_state->packet.stacked!=FALSE,
-            ext_state->packet.animate!=FALSE,GetTickCount64()))return;
-        const BYTE* pixels=clock.renderer.pixels.data();std::vector<BYTE> clipped;
-        if(!attached){
-            clipped.assign(pixels,pixels+static_cast<size_t>(size)*height*4);
-            // Alpha 1 makes transparent corners available as a drag handle.
-            for(size_t i=3;i<clipped.size();i+=4)if(!clipped[i])clipped[i]=1;
-            if(clock.resizeMode)ext_draw_handles(clock,clipped);
-            pixels=clipped.data();
-        }
-        if(attached){
-            clipped.assign(pixels,pixels+static_cast<size_t>(size)*height*4);
-            for(int y=0;y<height;++y)for(int x=0;x<size;++x){POINT point={clock.frame.left+x,clock.frame.top+y};
-                BYTE* pixel=clipped.data()+(static_cast<size_t>(y)*size+x)*4;
-                if(!PtInRect(&slot,point))memset(pixel,0,4);
-                else if(ext_armed && !pixel[3])pixel[3]=1; // Alt also owns transparent digital gaps.
-            }
-            tbe_clear_strip(reinterpret_cast<RGBQUAD*>(clipped.data()),size,height,&clock.frame,
-                ext_get_window(clock.binding.taskbar),TRUE);
-            pixels=clipped.data();
-        }
-        if(!ext_present_pixels(clock.window,clock.frame,pixels))return;
+        if (!ext_render_clock(clock, slot, time, force)) { clock.dirty = true; return; }
         clock.second=time.wSecond;clock.diameter=size;clock.lastFrame=clock.frame;clock.dirty=false;
     }
     if(attached && !clock.drag)ext_sync_order(clock);
@@ -640,12 +649,12 @@ extern "C" void ext_init_host(HWND owner,HINSTANCE module) {
 extern "C" void ext_close_hosts() { if(ext_state){ext_destroy_clocks(false);delete ext_state;ext_state=nullptr;} }
 extern "C" BOOL ext_handle_message(HWND owner,UINT message,WPARAM wParam,LPARAM lParam,LRESULT* result) {
     if(!ext_state)return FALSE;
-    DpiScope dpi;
     if(message==WM_COPYDATA){
         const COPYDATASTRUCT* data=reinterpret_cast<const COPYDATASTRUCT*>(lParam);
         if(!data || data->dwData!=EXT_DETACH_DATA)return FALSE;
         *result=FALSE;
         if(data->cbData==sizeof(EXT_DETACH_PACKET) && data->lpData){
+            DpiScope dpi;
             EXT_DETACH_PACKET packet;memcpy(&packet,data->lpData,sizeof(packet));
             try{
                 if(ext_receive_packet(packet,reinterpret_cast<HWND>(wParam))){
@@ -659,15 +668,16 @@ extern "C" BOOL ext_handle_message(HWND owner,UINT message,WPARAM wParam,LPARAM 
     }
     if(message==EXT_DETACH_ARM){
         *result=0;
-        if(ext_ready && ext_armed!=(wParam!=0)){ext_armed=wParam!=0;for(auto& clock:ext_clocks)if(!clock->floating && !clock->drag){ext_set_floating(*clock,false);ext_update_clock(*clock,true);}}
+        if(ext_ready && ext_armed!=(wParam!=0)){DpiScope dpi;ext_armed=wParam!=0;for(auto& clock:ext_clocks)if(!clock->floating && !clock->drag){ext_set_floating(*clock,false);ext_update_clock(*clock,true);}}
         return TRUE;
     }
     if(message==WM_TIMER && wParam==ext_timer && ext_ready && ext_armed!=((GetAsyncKeyState(VK_MENU)&0x8000)!=0))PostMessageW(ext_owner,EXT_DETACH_ARM,(GetAsyncKeyState(VK_MENU)&0x8000)?1:0,0);
     if(message==EXT_DETACH_COMMIT || (message==WM_TIMER && wParam==ext_timer)){
-        *result=0;if(ext_ready)try{for(auto& clock:ext_clocks)ext_update_clock(*clock);}catch(...){OutputDebugStringW(L"TClock: detached-clock update failed\n");}
+        *result=0;if(ext_ready)try{DpiScope dpi;for(auto& clock:ext_clocks)ext_update_clock(*clock);}catch(...){OutputDebugStringW(L"TClock: detached-clock update failed\n");}
         return TRUE;
     }
     if(message==WM_DISPLAYCHANGE && ext_ready){
+        DpiScope dpi;
         ext_refresh_displays();for(auto& clock:ext_clocks){if(clock->drag)ext_finish_drag(*clock,true);if(clock->floating)ext_restore_pose(*clock);clock->dirty=true;}
     }
     if((message==WM_TIMECHANGE || message==WM_SETTINGCHANGE || message==WM_POWERBROADCAST) && ext_ready)for(auto& clock:ext_clocks)clock->dirty=true;

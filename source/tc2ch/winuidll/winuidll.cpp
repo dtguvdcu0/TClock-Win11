@@ -26,6 +26,12 @@ static HWND g_wuiTarget = NULL;
 static HWND g_wuiHost = NULL;
 static TBE_REGION g_wuiEdge = {0};
 static TBE_FRAME g_wuiFrame = {0};
+static struct {
+	BOOL valid;
+	RECT window, cut;
+	int contentLeft, contentWidth;
+	COLORREF edgeColor;
+} g_wuiPresented;
 static HWND g_wuiTooltip = NULL;
 static WCHAR g_wuiTooltipText[4096];
 static TC_DISPLAY_BACKEND_RENDER_STATE g_wuiState;
@@ -578,7 +584,7 @@ BOOL WINAPI WuiApplySecondary(HWND target,const TC_DISPLAY_BACKEND_RENDER_STATE*
  return TRUE;
 }
 
-static void wui_present(HWND hwnd)
+static void wui_present(HWND hwnd, bool timer = false)
 {
 	RECT rcWindow;
 	POINT ptDst;
@@ -591,7 +597,10 @@ static void wui_present(HWND hwnd)
 	BYTE* pixels = NULL;
 	SIZE_T pixelCount;
 	HWND edgeTaskbar = NULL;
+	RECT cut = {};
+	COLORREF edgeColor;
 
+	if (!timer) g_wuiPresented.valid = FALSE;
 	if (!hwnd || !IsWindow(hwnd)) return;
 	{
 		WCHAR targetClass[80];
@@ -610,6 +619,11 @@ static void wui_present(HWND hwnd)
 	ptSrc.x = 0;
 	ptSrc.y = 0;
 
+	edgeColor = tbe_sample_strip(NULL, hwnd, edgeTaskbar, &cut);
+	if (timer && g_wuiPresented.valid && EqualRect(&rcWindow, &g_wuiPresented.window) &&
+	    g_wuiContentLeft == g_wuiPresented.contentLeft && g_wuiContentWidth == g_wuiPresented.contentWidth &&
+	    edgeColor == g_wuiPresented.edgeColor && (edgeColor == CLR_INVALID || EqualRect(&cut, &g_wuiPresented.cut))) return;
+	g_wuiPresented.valid = FALSE;
 	hdcScreen = GetDC(NULL);
 	if (!hdcScreen) return;
 	if (!tbe_ensure_frame(&g_wuiFrame, sizeWindow.cx, sizeWindow.cy)) goto cleanup;
@@ -642,17 +656,20 @@ static void wui_present(HWND hwnd)
 	GdiFlush();
 	wui_blend_pixels(pixels, sizeWindow.cx, sizeWindow.cy, g_wuiContentLeft,
         g_wuiLayerPixels, g_wuiLayerWidth, g_wuiLayerHeight);
-	{
-		RECT cut;
-		COLORREF edgeColor = tbe_sample_strip(hdcScreen, hwnd, edgeTaskbar, &cut);
-		tbe_write_strip((RGBQUAD*)pixels, sizeWindow.cx, sizeWindow.cy, &cut, edgeColor);
-	}
+	tbe_write_strip((RGBQUAD*)pixels, sizeWindow.cx, sizeWindow.cy, &cut, edgeColor);
 
 	blend.BlendOp = AC_SRC_OVER;
 	blend.BlendFlags = 0;
 	blend.SourceConstantAlpha = 255;
 	blend.AlphaFormat = AC_SRC_ALPHA;
-	UpdateLayeredWindow(hwnd, hdcScreen, &ptDst, &sizeWindow, hdcMem, &ptSrc, 0, &blend, ULW_ALPHA);
+	if (UpdateLayeredWindow(hwnd, hdcScreen, &ptDst, &sizeWindow, hdcMem, &ptSrc, 0, &blend, ULW_ALPHA)) {
+		g_wuiPresented.window = rcWindow;
+		g_wuiPresented.cut = cut;
+		g_wuiPresented.edgeColor = edgeColor;
+		g_wuiPresented.contentLeft = g_wuiContentLeft;
+		g_wuiPresented.contentWidth = g_wuiContentWidth;
+		g_wuiPresented.valid = TRUE;
+	}
 
 cleanup:
 	delete pGraphics;
@@ -1059,8 +1076,11 @@ static LRESULT CALLBACK wui_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 		}
 		if (wParam == WUI_TIMER_ID) {
 			wui_place(hwnd);
-			if (wui_sync_order(hwnd)) wui_present(hwnd);
-			else wui_hide_tip();
+			if (wui_sync_order(hwnd)) wui_present(hwnd, true);
+			else {
+				g_wuiPresented.valid = FALSE;
+				wui_hide_tip();
+			}
 			return 0;
 		}
 		break;
@@ -1077,6 +1097,8 @@ static LRESULT CALLBACK wui_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 	case WM_SETTINGCHANGE:
 	case WM_DISPLAYCHANGE:
 	case WM_DPICHANGED:
+	case WM_SHOWWINDOW:
+		g_wuiPresented.valid = FALSE;
 		tbe_reset_color();
 		break;
 	case WM_DESTROY:
@@ -1174,6 +1196,7 @@ static BOOL wui_store_state(const TC_DISPLAY_BACKEND_RENDER_STATE* state)
 	SIZE_T cb;
 
 	if (!state) return FALSE;
+	g_wuiPresented.valid = FALSE;
 	cb = state->cb;
 	if (cb > sizeof(g_wuiState)) cb = sizeof(g_wuiState);
 	ZeroMemory(&g_wuiState, sizeof(g_wuiState));

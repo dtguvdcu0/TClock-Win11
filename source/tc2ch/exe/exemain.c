@@ -1564,7 +1564,7 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 			else SendMessage(hwnd, WM_TIMER, IDTIMER_START, 0);			//タイマーの代わりにメインウィンドウに即刻IDTIMER_STARTメッセージ
 			InitMouseFunction(hwnd);
 			SetTimer(hwnd, IDTIMER_MAIN, 1000, NULL);		//メインループタイマー(IDTIMER_MAIN)周期を1秒に設定, 現時点では何の処理も行っていない。
-			SetTimer(hwnd, IDTIMER_CREATE, 5000, NULL);		//クリエイトタイマー(IDTIMER_CREATE)周期を5秒に設定
+
 			//DO_WS_AGGRESSIVE(); // Comment out by TTTT 20181125
 			return 0;
 		}
@@ -1611,12 +1611,6 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 			else if (wParam == PFB_POLL_TIMER)
 			{
 				pfb_on_timer(hwnd);
-			}
-			else if(wParam == IDTIMER_CREATE)	//クリエイトタイマー(デフォルト5秒)のタイムアウトの処理
-			{
-				//if (b_DebugLog) WriteDebug_New2("[exemain.c][WndProc] WM_TIMER(IDTIMER_CREATE) received");
-				SetTimer(hwnd, IDTIMER_CREATE, 60000, NULL);	//以降はタイムアウトを60秒に場合
-				//DO_WS_AGGRESSIVE(); // Comment out by TTTT 20181125
 			}
 			else if (wParam == IDTIMER_ZOMBIECHECK)	//ゾンビチェックのタイムアウトの処理 by TTTT 20181125
 			{
@@ -1926,7 +1920,7 @@ void TerminateTClock(HWND hwnd)
 	EndMouseFunction(hwnd);
 	update_Stop();
 	KillTimer(hwnd, IDTIMER_MAIN);
-	KillTimer(hwnd, IDTIMER_CREATE);
+
 	KillTimer(hwnd, IDTIMER_ZOMBIECHECK);
 	TerminateExtensionsOnExplicitExitIfNeeded();
 	g_ExitRequestedFromMenu = FALSE;
@@ -1981,7 +1975,7 @@ void TerminateTClockFromDLL(HWND hwnd, BOOL restartRequested)
 	EndMouseFunction(hwnd);
 	update_Stop();
 	KillTimer(hwnd, IDTIMER_MAIN);
-	KillTimer(hwnd, IDTIMER_CREATE);
+
 	KillTimer(hwnd, IDTIMER_ZOMBIECHECK);
 	TerminateExtensionsOnExplicitExitIfNeeded();
 	g_ExitRequestedFromMenu = FALSE;

@@ -23,7 +23,8 @@ struct FLP_CONTEXT {
     SIZE size = {};
     int height = 0;
     BOOL vertical = FALSE, seconds = FALSE, colon = FALSE;
-    bool ready = false, active = false;
+    bool ready = false, active = false, settled = false;
+    ULONGLONG revision = 0;
     int previous[6] = {}, target[6] = {};
     ULONGLONG sample = 0, lastTick = 0, start = 0;
 };
@@ -292,6 +293,7 @@ BOOL flp_render(FLP_CONTEXT* context, int height, BOOL vertical, BOOL seconds, B
         int digits[] = {time->wHour/10, time->wHour%10, time->wMinute/10,
             time->wMinute%10, time->wSecond/10, time->wSecond%10};
         if (!context->ready || sample != context->sample || tick < context->lastTick) {
+            context->settled = false;
             bool normal = context->ready && sample == context->sample+1 && tick >= context->lastTick &&
                 tick-context->lastTick <= (seconds ? 2000ULL : 62000ULL);
             std::copy(context->target, context->target+6, context->previous);
@@ -301,6 +303,7 @@ BOOL flp_render(FLP_CONTEXT* context, int height, BOOL vertical, BOOL seconds, B
         }
         context->lastTick = tick;
         if (!animate || tick-context->start >= (ULONGLONG)duration) context->active = false;
+        if (context->settled) return TRUE;
         REAL progress = context->active ? (REAL)(tick-context->start)/(REAL)duration : 1.0f;
         std::fill(context->pixels.begin(), context->pixels.end(), (BYTE)0);
         Bitmap target(size.cx, size.cy, size.cx*4, PixelFormat32bppPARGB, context->pixels.data());
@@ -340,6 +343,8 @@ BOOL flp_render(FLP_CONTEXT* context, int height, BOOL vertical, BOOL seconds, B
         if (context->nixie && context->showBase && !vertical)
             nix_paint_base(graphics, context->nixieStyle, 0, 0, (REAL)size.cx, (REAL)height/142, false);
         graphics.Flush(FlushIntentionSync);
+        context->settled = !context->active;
+        ++context->revision;
         return TRUE;
     } catch (...) { return FALSE; }
 }
@@ -347,6 +352,11 @@ BOOL flp_render(FLP_CONTEXT* context, int height, BOOL vertical, BOOL seconds, B
 BOOL flp_is_active(const FLP_CONTEXT* context)
 {
     return context && context->active;
+}
+
+ULONGLONG flp_get_revision(const FLP_CONTEXT* context)
+{
+    return context ? context->revision : 0;
 }
 
 const BYTE* flp_get_pixels(const FLP_CONTEXT* context, SIZE* size)

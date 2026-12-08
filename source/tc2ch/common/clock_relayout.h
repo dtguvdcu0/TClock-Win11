@@ -1,0 +1,5 @@
+#pragma once
+
+#define CLOCKM_REQUEST_RECOVERY (WM_USER+214)
+
+#define CLKR_RELAYOUT_ONLY 1

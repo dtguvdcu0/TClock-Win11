@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include "wui_taskbar.h"
+#include "../common/clock_relayout.h"
 #include <ocidl.h>
 #include <xamlom.h>
 #include <atomic>
@@ -152,11 +153,12 @@ struct Lease {
     HWND shell = nullptr, clock = nullptr, bridge = nullptr, tray = nullptr;
     HANDLE published = nullptr;
     double contentDelta = 0, marginScale = 0;
+    bool bottomSlot = false;
     bool baselineKnown = false;
     bool anchorOwned = false, conflict = false, restoring = false;
     DockEdge edge = DockEdge::Unknown;
 
-    bool ContentTop(FrameworkElement const& element, double& top) {
+    bool ContentEdge(FrameworkElement const& element, double& edgeY) {
         RECT task{}, host{}, native{};
         if (!IsWindow(bridge) || !IsWindow(tray) || GetAncestor(bridge, GA_ROOT) != shell ||
             GetAncestor(tray, GA_ROOT) != shell || !GetWindowRect(shell, &task) ||
@@ -177,8 +179,9 @@ struct Lease {
         double bottom = (position.Y + parent.ActualHeight()) * scale + host.top;
         if (!std::isfinite(bottom) || std::abs(bottom - native.bottom) > 2 ||
             std::abs(parent.ActualWidth() * scale - (native.right - native.left)) > 2) return false;
-        top = element.TransformToVisual(nullptr).TransformPoint({0, 0}).Y * scale + host.top - task.top;
-        return std::isfinite(top);
+        float localY = bottomSlot ? static_cast<float>(element.ActualHeight()) : 0.0f;
+        edgeY = element.TransformToVisual(nullptr).TransformPoint({0, localY}).Y * scale + host.top - task.top;
+        return std::isfinite(edgeY);
     }
     HRESULT Publish(FrameworkElement const& element, Log& log) {
         if (!wui_check_windows(shell, clock)) return S_FALSE;
@@ -188,17 +191,19 @@ struct Lease {
             log.Write(L"anchor-conflict\tno-overwrite\r\n"); return S_FALSE;
         }
         double content = 0; RECT task{};
-        if (!ContentTop(element, content) || !GetWindowRect(shell, &task)) return E_PENDING;
+        if (!ContentEdge(element, content) || !GetWindowRect(shell, &task)) return bottomSlot ? S_FALSE : E_PENDING;
         auto root = element.XamlRoot();
         double scale = root ? root.RasterizationScale() : 0;
         if (!std::isfinite(scale) || scale <= 0) return E_FAIL;
-        double position = content - contentDelta * scale;
+        double position = bottomSlot ? task.bottom - task.top : content - contentDelta * scale;
         RECT area{};
         if (!GetWindowRect(clock, &area) || !std::isfinite(position) ||
             position < area.bottom - area.top || position > task.bottom - task.top) return E_PENDING;
+        if (bottomSlot && std::lround(content) > position - (area.bottom - area.top)) return S_FALSE;
         HANDLE value = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(std::lround(position)) + 1);
         if (current != value) {
             if (!SetPropW(clock, WUI_TASKBAR_ANCHOR_PROPERTY, value)) return HRESULT_FROM_WIN32(GetLastError());
+            PostMessageW(clock, WM_COMMAND, CLOCKM_REQUEST_RECOVERY, CLKR_RELAYOUT_ONLY);
             log.Write(L"anchor-published\ty=%lld\r\n", static_cast<long long>(reinterpret_cast<INT_PTR>(value) - 1));
         }
         published = value; anchorOwned = true; return S_OK;
@@ -210,6 +215,7 @@ struct Lease {
             anchorOwned = false; conflict = true; return S_FALSE;
         }
         if (RemovePropW(clock, WUI_TASKBAR_ANCHOR_PROPERTY) != published) return E_FAIL;
+        if (bottomSlot) PostMessageW(clock, WM_COMMAND, CLOCKM_REQUEST_RECOVERY, CLKR_RELAYOUT_ONLY);
         anchorOwned = false; log.Write(L"anchor-removed\r\n"); return S_OK;
     }
     HRESULT Restore(Log& log, bool settle = true, bool boundary = false) {
@@ -222,10 +228,13 @@ struct Lease {
             HRESULT result = margin.Restore(element, FrameworkElement::MarginProperty());
             if (FAILED(result)) return result;
             if (result == S_FALSE) { conflict = true; log.Write(L"restore-external-change\tno-overwrite\r\n"); }
-            if (hadLease && result == S_OK) log.Write(L"restored\tmarginTop=%.3f\ttid=%lu\r\n",
-                element.Margin().Top, GetCurrentThreadId());
+            if (hadLease && result == S_OK) log.Write(L"restored\tmargin=%.3f\ttid=%lu\r\n",
+                bottomSlot ? element.Margin().Bottom : element.Margin().Top, GetCurrentThreadId());
         }
-        if ((anchorOwned || (boundary && baselineKnown)) && settle && !conflict && element && wui_check_windows(shell, clock) &&
+        // A horizontal tray cannot settle to a vertical anchor during renderer shutdown.
+        DockEdge currentEdge = settle && !bottomSlot ? wui_get_edge(shell) : DockEdge::Unknown;
+        bool settleVertical = currentEdge == DockEdge::Left || currentEdge == DockEdge::Right;
+        if (settleVertical && (anchorOwned || (boundary && baselineKnown)) && !conflict && element && wui_check_windows(shell, clock) &&
             IsWindow(tray) && IsWindow(bridge)) {
             HRESULT result = Publish(element, log);
             // A transitional XAML placement must never overwrite a valid anchor.
@@ -272,29 +281,37 @@ struct Lease {
         if (!std::isfinite(scale) || scale <= 0 || !std::isfinite(pixels) ||
             !GetWindowRect(shell, &task) || pixels >= task.bottom - task.top) return Restore(log);
         if (margin.owned && scale != marginScale) return Restore(log);
-        if (!anchorOwned) {
+        if (!bottomSlot && !anchorOwned) {
             double content = 0;
             if (!IsWindow(tray) || GetAncestor(tray, GA_ROOT) != shell ||
-                !GetWindowRect(tray, &native) || !ContentTop(element, content)) return S_FALSE;
+                !GetWindowRect(tray, &native) || !ContentEdge(element, content)) return S_FALSE;
             contentDelta = (content - (native.top - task.top)) / scale;
             baselineKnown = true;
         }
-        // Publish before measure can move the native tray. The clock consumes
-        // the notification content anchor, independent of this added margin.
-        HRESULT result = Publish(element, log);
-        if (result != S_OK) {
-            if (margin.owned) return Restore(log);
-            return result;
+        if (!bottomSlot) {
+            // The middle position tracks the unreserved top of the notification content.
+            HRESULT result = Publish(element, log);
+            if (result != S_OK) return margin.owned ? Restore(log) : result;
         }
         Thickness desired = margin.owned ? margin.baseline : element.Margin();
         // XAML stores Thickness components as float; retain exact lease ownership after readback.
-        desired.Top = static_cast<float>(desired.Top + pixels / scale);
+        double& side = bottomSlot ? desired.Bottom : desired.Top;
+        side = static_cast<float>(side + pixels / scale);
         bool unchanged = margin.owned && margin.written == desired;
-        result = margin.Write(element, property, desired);
+        HRESULT result = margin.Write(element, property, desired);
         if (FAILED(result)) return result;
         marginScale = scale;
-        if (!unchanged) log.Write(L"applied\tpixels=%.3f\tscale=%.6f\tmarginTop=%.3f\ttid=%lu\r\n",
-            pixels, scale, desired.Top, GetCurrentThreadId());
+        if (!unchanged) log.Write(L"applied\tpixels=%.3f\tscale=%.6f\tmargin=%.3f\ttid=%lu\r\n",
+            pixels, scale, side, GetCurrentThreadId());
+        if (bottomSlot) {
+            // Publish only after the arranged content leaves the full clock height free.
+            result = Publish(element, log);
+            if (result == S_FALSE && anchorOwned) {
+                HRESULT released = ReleaseAnchor(log);
+                if (FAILED(released)) return released;
+            }
+            return result;
+        }
         return S_OK;
     }
     void Clear() {
@@ -504,7 +521,9 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                 HRESULT result = S_OK;
                 try {
                     if (clear) {
-                        result = lease.Restore(log);
+                        // A new placement session validates its own slot after the old margin is released.
+                        bool requestedBottom = GetPropW(clock, WUI_TASKBAR_BOTTOM_PROPERTY) != nullptr;
+                        result = lease.Restore(log, requestedBottom == lease.bottomSlot);
                         if (SUCCEEDED(result)) lease.Clear();
                     } else {
                         if (replace) {
@@ -559,6 +578,17 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         bool drained = DrainCache();
         return restored && drained;
     }
+    // Out-of-context location notifications are delivered on the subscribing worker.
+    inline static thread_local Taskbar* locationOwner = nullptr;
+    bool locationChanged = false;
+    HWND notificationTray = nullptr;
+    static void CALLBACK LocationChanged(HWINEVENTHOOK, DWORD, HWND window, LONG object,
+        LONG child, DWORD, DWORD) {
+        auto owner = locationOwner;
+        if (owner && object == OBJID_WINDOW && child == CHILDID_SELF &&
+            (window == owner->shell || window == owner->clock || window == owner->notificationTray))
+            owner->locationChanged = true;
+    }
     static DWORD WINAPI Worker(void* parameter) {
         auto self = static_cast<Taskbar*>(parameter);
         HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -568,20 +598,45 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         self->log.Write(L"advise-end\thr=0x%08X\r\n", static_cast<unsigned>(advise));
         bool safe = true; unsigned long long generation = 0;
         if (SUCCEEDED(advise)) {
+            locationOwner = self;
+            HWINEVENTHOOK hook = self->lease.bottomSlot ? SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr, LocationChanged, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT) : nullptr;
+            ULONGLONG settleUntil = 0;
+            if (self->lease.bottomSlot && !hook) {
+                self->log.Write(L"location-hook-unavailable\terror=%lu\tfallback=middle\r\n", GetLastError());
+                self->lease.bottomSlot = false;
+            }
             SetEvent(self->ready);
-            while (WaitForSingleObject(self->stop, 250) == WAIT_TIMEOUT &&
-                wui_check_windows(self->shell, self->clock)) {
+            while (wui_check_windows(self->shell, self->clock)) {
+                DWORD wait = hook
+                    ? MsgWaitForMultipleObjectsEx(1, &self->stop, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                    : WaitForSingleObject(self->stop, 250);
+                if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+                MSG msg;
+                while (hook && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 self->FlushCache();
                 if (self->cacheFailed) break;
                 Candidate next;
                 AcquireSRWLockShared(&self->treeLock); next = self->candidate;
                 ReleaseSRWLockShared(&self->treeLock);
-                if (next.generation != generation) {
+                bool replace = next.generation != generation;
+                bool moved = self->locationChanged;
+                self->locationChanged = false;
+                if (replace || moved) settleUntil = GetTickCount64() + 1500;
+                if (hook && !replace && !moved && (!settleUntil || GetTickCount64() > settleUntil)) continue;
+                if (replace) {
+                    self->notificationTray = FindWindowExW(self->shell, nullptr, L"TrayNotifyWnd", nullptr);
                     if (!self->Run(nullptr, true)) { safe = false; break; }
                     self->active = next.dispatcher; generation = next.generation;
                     if (next.target && !self->Run(&next, false)) { safe = false; break; }
                 } else if (!self->Run(nullptr, false)) { safe = false; break; }
+                if (self->actionResult.load() == S_OK) settleUntil = 0;
             }
+            locationOwner = nullptr;
+            if (hook) UnhookWinEvent(hook);
         }
         self->stopping = true;
         // Drain a previously queued action before reusing its completion event.
@@ -653,7 +708,8 @@ public:
                 parts.push_back(data.substr(begin, end - begin)); begin = end + 1;
             }
             parts.push_back(data.substr(begin));
-            if (parts.size() != 7 || parts[0] != L"1") return E_INVALIDARG;
+            if (parts.size() != 8 || parts[0] != L"2" || (parts[7] != L"0" && parts[7] != L"1")) return E_INVALIDARG;
+            lease.bottomSlot = parts[7] == L"1";
             shell = reinterpret_cast<HWND>(_wcstoui64(parts[1].c_str(), nullptr, 10));
             clock = reinterpret_cast<HWND>(_wcstoui64(parts[2].c_str(), nullptr, 10));
             wchar_t type[64] = {};
@@ -728,7 +784,7 @@ public:
 };
 
 // Original-module coordinator: one session at a time, including restoration.
-struct Request { HWND shell = nullptr, clock = nullptr; unsigned long long epoch = 0; };
+struct Request { HWND shell = nullptr, clock = nullptr; unsigned long long epoch = 0; bool bottomSlot = false; };
 SRWLOCK g_requestLock = SRWLOCK_INIT;
 Request g_request;
 HANDLE g_wake = nullptr;
@@ -775,8 +831,8 @@ HRESULT wui_begin_session(HMODULE original, const Request& request, Session& ses
     session.ready = CreateEventW(nullptr, TRUE, FALSE, (stopName + L"-ready").c_str());
     if (!session.stop || !session.done || !session.failed || !session.ready) return E_FAIL;
     std::wstring logPath = std::wstring(temp) + stem + L".log";
-    std::wstring data = L"1|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
-        std::to_wstring(reinterpret_cast<UINT_PTR>(request.clock)) + L"|" + stopName + L"|" + doneName + L"|" + failName + L"|" + logPath;
+    std::wstring data = L"2|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
+        std::to_wstring(reinterpret_cast<UINT_PTR>(request.clock)) + L"|" + stopName + L"|" + doneName + L"|" + failName + L"|" + logPath + (request.bottomSlot ? L"|1" : L"|0");
     session.shadow = LoadLibraryExW(session.path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!session.shadow) return HRESULT_FROM_WIN32(GetLastError());
@@ -864,9 +920,10 @@ DWORD WINAPI wui_run_coordinator(void* parameter) {
 void wui_reserve_taskbar(HWND taskbar, HWND clock) {
     if (!wui_check_windows(taskbar, clock)) return;
     AcquireSRWLockExclusive(&g_requestLock);
-    bool changed = g_request.shell != taskbar || g_request.clock != clock;
+    bool bottomSlot = GetPropW(clock, WUI_TASKBAR_BOTTOM_PROPERTY) != nullptr;
+    bool changed = g_request.shell != taskbar || g_request.clock != clock || g_request.bottomSlot != bottomSlot;
     if (changed) {
-        g_request.shell = taskbar; g_request.clock = clock; ++g_request.epoch;
+        g_request.shell = taskbar; g_request.clock = clock; g_request.bottomSlot = bottomSlot; ++g_request.epoch;
     }
     if (!g_running && g_request.epoch != g_failedEpoch && wui_measure_slot(taskbar, clock) > 0) {
         HMODULE module = nullptr;

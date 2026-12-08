@@ -85,9 +85,7 @@
 #define CLOCKM_DLLALIVE  (WM_USER+211)	//Added by TTTT
 #define CLOCKM_SNAPSHOT_AUTOBACK_SAVE (WM_USER+212)
 #define CLOCKM_QUERY_HEALTH (WM_USER+213)
-#define CLOCKM_REQUEST_RECOVERY (WM_USER+214)
-
-#define CLKR_RELAYOUT_ONLY 1
+#include "../common/clock_relayout.h"
 
 #define CLOCKM_SLEEP_IN  (WM_USER+220)	//Added by TTTT
 #define CLOCKM_SLEEP_AWAKE  (WM_USER+221)	//Added by TTTT

@@ -47,6 +47,7 @@ static BOOL ext_update_surface(const SYSTEMTIME* time,const RECT* slot);
 #include "../common/text_codec.h"
 #include "../common/ini_io_utf8.h"
 #include "../winuidll/wui_api.h"
+#include "../winuidll/wui_taskbar.h"
 static LED_SURFACE* g_ledSurface;
 static LED_SURFACE* g_ledSubSurfaces[MAX_SUBSCREEN];
 static void ext_stop_surfaces(void);
@@ -2181,6 +2182,7 @@ static BOOL wui_run_pass(void)
 /* Display backend settings are read on settings loads (g_wuiIniValid cleared there), not per draw. */
 static BOOL g_wuiIniValid;
 static int g_wuiIniBackend;
+static BOOL g_wuiSideBottom;
 static DWORD g_wuiIniRenderer;
 static BOOL g_wuiIniRendererSet;
 
@@ -2189,10 +2191,15 @@ static void wui_refresh(void)
 	int backend;
 
 	if (!g_wuiIniValid) {
+		g_wuiSideBottom = GetMyRegLong("Win11", "SideClockBottom", 0) == 1;
 		g_wuiIniBackend = (int)GetMyRegLong("Win11", "ExperimentalDisplayBackend", -1);
 		g_wuiIniRenderer = (DWORD)GetMyRegLong("Win11", "ExperimentalTextRenderer", -1);
 		g_wuiIniRendererSet = g_wuiIniRenderer != (DWORD)-1;
 		g_wuiIniValid = TRUE;
+	}
+	if (IsWindow(hwndClockMain)) {
+		if (g_wuiSideBottom) SetPropW(hwndClockMain, WUI_TASKBAR_BOTTOM_PROPERTY, (HANDLE)(INT_PTR)1);
+		else RemovePropW(hwndClockMain, WUI_TASKBAR_BOTTOM_PROPERTY);
 	}
 	backend = wui_sanitize(g_wuiIniBackend == -1 ? TC_DISPLAY_BACKEND_GDI : g_wuiIniBackend);
 	if (IsVertTaskbar(hwndTaskBarMain)) backend = TC_DISPLAY_BACKEND_WINUI;

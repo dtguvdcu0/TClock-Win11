@@ -784,6 +784,7 @@ INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 		case WM_DESTROY:
 			KillTimer(hDlg, 2); return TRUE;
 		case WM_COMMAND:
+			if (LOWORD(wParam) == IDC_WIN11_SIDE_POSITION && HIWORD(wParam) != CBN_SELCHANGE) return TRUE;
 			if (LOWORD(wParam) == IDC_AB_OPEN || LOWORD(wParam) == IDC_AB_HORIZONTAL) {
 				AB_DIALOG state = { 0 };
 				state.profile = LOWORD(wParam) == IDC_AB_OPEN ? AB_SIDE : AB_HORIZONTAL;
@@ -863,6 +864,10 @@ static void OnInit(HWND hDlg)
 	CheckDlgButton(hDlg, IDC_ETC_USE_WIN11NOTIFY, (BOOL)GetMyRegLong("Color_Font", "AutoBackMatchTaskbar", 1));
 	CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, hideClock ? BST_CHECKED : BST_UNCHECKED);
 	EnsureHideClockActionButtons(hDlg);
+	SendDlgItemMessageW(hDlg, IDC_WIN11_SIDE_POSITION, CB_ADDSTRING, 0, (LPARAM)(b_EnglishMenu ? L"Middle" : L"\u4e2d"));
+	SendDlgItemMessageW(hDlg, IDC_WIN11_SIDE_POSITION, CB_ADDSTRING, 0, (LPARAM)(b_EnglishMenu ? L"Bottom" : L"\u4e0b"));
+	SendDlgItemMessageW(hDlg, IDC_WIN11_SIDE_POSITION, CB_SETCURSEL,
+		GetMyRegLong("Win11", "SideClockBottom", 0) == 1, 0);
 	{
 		int profile;
 		for (profile = 0; profile < AB_PROFILE_COUNT; ++profile) {
@@ -887,6 +892,7 @@ static void OnInit(HWND hDlg)
 		EnableDlgItem(hDlg, IDC_WIN11_HIDE_NATIVE_CLOCK, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_ENABLE_TRANSPARENCY, FALSE);
+		EnableDlgItem(hDlg, IDC_WIN11_SIDE_POSITION, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, FALSE);
 		EnableDlgItem(hDlg, IDC_SPG_ETC_CUT_LIMIT, FALSE);
@@ -922,6 +928,11 @@ static BOOL OnApply(HWND hDlg)
    }
   }
  }
+	if (IsWindowEnabled(GetDlgItem(hDlg, IDC_WIN11_SIDE_POSITION))) {
+		LRESULT selected = SendDlgItemMessageW(hDlg, IDC_WIN11_SIDE_POSITION, CB_GETCURSEL, 0, 0);
+		if ((selected == 0 || selected == 1) && selected != GetMyRegLong("Win11", "SideClockBottom", 0) &&
+			!SetMyRegLong("Win11", "SideClockBottom", (LONG)selected)) return FALSE;
+	}
 	SetMyRegLong("Color_Font", "AutoBackMatchTaskbar", IsDlgButtonChecked(hDlg, IDC_ETC_USE_WIN11NOTIFY));
 	if (IsDlgButtonChecked(hDlg, IDC_ETC_USE_WIN11NOTIFY)) {
 		SetMyRegLong("Color_Font", "UseBackColor", 0);

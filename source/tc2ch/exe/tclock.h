@@ -144,9 +144,7 @@ int r_strcmp(const char* d, const char* s);
 #define CLOCKM_DLLALIVE  (WM_USER+211)	//Added by TTTT
 #define CLOCKM_SNAPSHOT_AUTOBACK_SAVE (WM_USER+212)
 #define CLOCKM_QUERY_HEALTH (WM_USER+213)
-#define CLOCKM_REQUEST_RECOVERY (WM_USER+214)
-
-#define CLKR_RELAYOUT_ONLY 1
+#include "../common/clock_relayout.h"
 
 #define CLKH_WIN11_MAIN          0x0001
 #define CLKH_LAYOUT_DEGRADED     0x0002

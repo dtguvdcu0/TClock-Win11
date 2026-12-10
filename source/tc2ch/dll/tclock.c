@@ -997,6 +997,9 @@ int posXMainClock = 0;
 int typeWin11Taskbar = 1;
 //『小さいタスクバー』でトレイ位置調整するかどうか
 BOOL bAdjustTrayWin11SmallTaskbar = TRUE;
+// [Win11] NativeClockMod=1 while the HideClock policy is off: the shell clock shows TClock's clock.
+BOOL bWin11NativeClockMod = FALSE;
+BOOL w11_is_clock_hidden(void);
 
 //通知領域用オブジェクト
 HBRUSH hBrushWin11Notify;
@@ -1829,7 +1832,8 @@ static BOOL wui_fill_state(TC_DISPLAY_BACKEND_RENDER_STATE* state, SYSTEMTIME* p
 	g_wuiFrameValid = TRUE;
     if (ext_is_active() && GetClientRect(hwndClockMain, &rcClient)) {
         RECT slot;
-        if(g_extDetachWanted)SetRect(&rcClient,0,0,widthMainClockFrame,heightMainClockFrame);
+        /* A detached image clock and the native clock mode lay out on the frame, not the window. */
+        if(g_extDetachWanted || bWin11NativeClockMod)SetRect(&rcClient,0,0,widthMainClockFrame,heightMainClockFrame);
         ext_get_content(&rcClient, &slot);
         state->contentVersion = 1;
         state->contentRect = rcClient;
@@ -1840,6 +1844,8 @@ static BOOL wui_fill_state(TC_DISPLAY_BACKEND_RENDER_STATE* state, SYSTEMTIME* p
         }
     }
 	if (formatSpans.overflow || !GetClientRect(hwndClockMain, &rcClient)) return FALSE;
+	/* The native clock mode window covers the shell button; the text lays out on the frame. */
+	if (bWin11NativeClockMod) SetRect(&rcClient, 0, 0, widthMainClockFrame, heightMainClockFrame);
     if (state->contentVersion) rcClient = state->contentRect;
 	if (!hdcClock) {
 		hdcFace = GetDC(hwndClockMain);
@@ -2026,7 +2032,9 @@ static void wui_push_frame(TC_DISPLAY_BACKEND_RENDER_STATE* state)
 {
 	wui_push_secondary(state);
 	/* A render-provider frame lives in the GDI layer, so WinUI composes that layer too. */
-	if (g_wuiDllLive && !g_wuiStyleFallback && (IsVertTaskbar(hwndTaskBarMain) || ext_is_active() || rrt_showing()) && m_color_start) {
+	/* The native clock mode composes the whole frame, so it always takes the layer. */
+	if (g_wuiDllLive && !g_wuiStyleFallback && (IsVertTaskbar(hwndTaskBarMain) || ext_is_active() || rrt_showing() ||
+		bWin11NativeClockMod) && m_color_start) {
 		GdiFlush();
 		state->layerPixels = (const BYTE*)m_color_start;
 		state->layerWidth = bmi_MainClock.bmiHeader.biWidth;
@@ -2192,6 +2200,7 @@ static void wui_refresh(BOOL drawing)
 
 	if (!g_wuiIniValid) {
 		g_wuiSideBottom = GetMyRegLong("Win11", "SideClockBottom", 0) == 1;
+		bWin11NativeClockMod = bWin11Main && GetMyRegLong("Win11", "NativeClockMod", 0) == 1 && !w11_is_clock_hidden();
 		g_wuiIniBackend = (int)GetMyRegLong("Win11", "ExperimentalDisplayBackend", -1);
 		g_wuiIniRenderer = (DWORD)GetMyRegLong("Win11", "ExperimentalTextRenderer", -1);
 		g_wuiIniRendererSet = g_wuiIniRenderer != (DWORD)-1;
@@ -2200,14 +2209,17 @@ static void wui_refresh(BOOL drawing)
 	if (IsWindow(hwndClockMain)) {
 		if (g_wuiSideBottom) SetPropW(hwndClockMain, WUI_TASKBAR_BOTTOM_PROPERTY, (HANDLE)(INT_PTR)1);
 		else RemovePropW(hwndClockMain, WUI_TASKBAR_BOTTOM_PROPERTY);
+		if (bWin11NativeClockMod) SetPropW(hwndClockMain, WUI_TASKBAR_NATIVE_PROPERTY, (HANDLE)(INT_PTR)1);
+		else RemovePropW(hwndClockMain, WUI_TASKBAR_NATIVE_PROPERTY);
 	}
 	backend = wui_sanitize(g_wuiIniBackend == -1 ? TC_DISPLAY_BACKEND_GDI : g_wuiIniBackend);
-	if (IsVertTaskbar(hwndTaskBarMain)) backend = TC_DISPLAY_BACKEND_WINUI;
+	/* The native clock session and its input surface live in the WinUI module. */
+	if (IsVertTaskbar(hwndTaskBarMain) || bWin11NativeClockMod) backend = TC_DISPLAY_BACKEND_WINUI;
 	g_wuiCfg = backend;
 	g_wuiTextRenderer = g_wuiIniRendererSet ? g_wuiIniRenderer : (backend == TC_DISPLAY_BACKEND_WINUI ? 1u : 0u);
 	if (g_wuiTextRenderer > 2) g_wuiTextRenderer = 0;
 	/* The stored backend is normalized once; an unchanged value is not written again. */
-	if (!IsVertTaskbar(hwndTaskBarMain) && g_wuiIniBackend != backend &&
+	if (!IsVertTaskbar(hwndTaskBarMain) && !bWin11NativeClockMod && g_wuiIniBackend != backend &&
 		SetMyRegLong("Win11", "ExperimentalDisplayBackend", backend)) g_wuiIniBackend = backend;
 
 	if (g_wuiCfg == TC_DISPLAY_BACKEND_GDI) {
@@ -2403,7 +2415,8 @@ static void wui_draw_body(HDC hdc, SYSTEMTIME* pt, int beat100)
 
 static void wui_draw_main(HDC hdc, SYSTEMTIME* pt, int beat100)
 {
-	if (bWin11Main) tbe_update_region(hwndClockMain, hwndTaskBarMain, &g_tbeRegion);
+	/* The native clock mode keeps the clock window's empty region. */
+	if (bWin11Main && !bWin11NativeClockMod) tbe_update_region(hwndClockMain, hwndTaskBarMain, &g_tbeRegion);
 	if (g_wuiCfg == TC_DISPLAY_BACKEND_WINUI || g_wuiMode == TC_DISPLAY_BACKEND_WINUI)
 		wui_draw_body(hdc, pt, beat100);
 	else
@@ -6553,7 +6566,7 @@ void DrawClockSub(HDC hdc, SYSTEMTIME* pt, int beat100)
 	}
 
 	GetClientRect(hwndClockMain, &rcClock);
-    if(g_extDetachWanted)SetRect(&rcClock,0,0,widthMainClockFrame,heightMainClockFrame);
+    if(g_extDetachWanted || bWin11NativeClockMod)SetRect(&rcClock,0,0,widthMainClockFrame,heightMainClockFrame);
 
 
 	if (!hdcClock) return;
@@ -7036,7 +7049,8 @@ void DrawClockSub(HDC hdc, SYSTEMTIME* pt, int beat100)
 
 	//点滅処理は、フォントのみ反転として、TextColorFromInfoVal()の機能として実装
 	RECT present;ext_get_source(hwndClockMain,&present);
-	if (!g_wuiSubOnly) {
+	/* The native clock mode window has an empty region; the shell clock shows the frame. */
+	if (!g_wuiSubOnly && !bWin11NativeClockMod) {
 		HDC source = hdcClock;
 		POINT origin = {present.left, present.top};
 		BOOL complete = TRUE;
@@ -9149,6 +9163,14 @@ static BOOL ext_publish_hosts(const RECT* slot)
         home->target=(uint64_t)(UINT_PTR)hwndClockMain; home->taskbar=(uint64_t)(UINT_PTR)hwndTaskBarMain;
         home->anchor=(uint64_t)(UINT_PTR)anchor;
         SetRect(&home->bounds,x,y,x+g_extSize.cx,y+g_extSize.cy); home->slot=*slot;
+        /* The native clock mode window covers the shell button and the frame image is centred in it. */
+        if (bWin11NativeClockMod) {
+            RECT client;
+            if (GetClientRect(hwndClockMain,&client)) {
+                int dx=(client.right-widthMainClockFrame)/2, dy=(client.bottom-heightMainClockFrame)/2;
+                OffsetRect(&home->bounds,dx,dy); OffsetRect(&home->slot,dx,dy);
+            }
+        }
         for(int i=0;i<MAX_SUBSCREEN && packet.count<EXT_DETACH_MAX;++i){
             RECT client; int cx,cy,left,top,width,height;
             if(!bEnableSpecificSubClk[i] || bSuppressUpdateSubClk[i] || !IsWindow(hwndClockSubClk[i]) ||

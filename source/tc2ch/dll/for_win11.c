@@ -119,6 +119,8 @@ extern int posXMainClock;
 extern int typeWin11Taskbar;
 //『小さいタスクバー』でトレイ位置調整するかどうか
 extern BOOL bAdjustTrayWin11SmallTaskbar;
+// Native clock mode: TClock's clock frame is shown in the shell clock (requires HideClock off).
+extern BOOL bWin11NativeClockMod;
 
 //通知領域用オブジェクト
 extern HBRUSH hBrushWin11Notify;
@@ -1965,6 +1967,11 @@ static BOOL IsHideClockPolicyEnabled(void)
 	RegCloseKey(hkey);
 	return (regtype == REG_DWORD && reg_data != 0);
 }
+BOOL w11_is_clock_hidden(void)
+{
+	return IsHideClockPolicyEnabled();
+}
+
 BOOL SetModifiedWidthWin11Tray(void) //戻り値はアイコンの有無が変化したかどうか：変化したらTRUE
 {
 	BOOL bPrev;
@@ -2049,6 +2056,21 @@ static void w11_place_vert(void)
 
 
 
+// Native clock mode keeps the shell tray layout. The clock window covers the shell
+// clock button without drawing (empty region); the WinUI surface forwards input to it.
+static void w11_place_native(void)
+{
+	RECT rect;
+	HRGN empty;
+
+	if (!wui_get_native_rect(hwndClockMain, &rect)) SetRect(&rect, 0, 0, 1, 1);
+	SetWindowPos(hwndClockMain, HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+		SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
+	empty = CreateRectRgn(0, 0, 0, 0);
+	if (empty && !SetWindowRgn(hwndClockMain, empty, TRUE)) DeleteObject(empty);
+	if (IsWindow(hwndWin11Notify)) ShowWindow(hwndWin11Notify, SW_HIDE);
+}
+
 void SetMainClockOnTasktray_Win11(void)
 {
 	BOOL bCanUseWin11Layout;
@@ -2075,6 +2097,11 @@ void SetMainClockOnTasktray_Win11(void)
 	//確保すべき時計のサイズを取得
 	CalcMainClockSize();
 	SIZE frame;ext_get_frame(hwndClockMain,widthMainClockFrame,heightMainClockFrame,&frame);
+	if (bWin11NativeClockMod) {
+		w11_place_native();
+		CreateClockDC();
+		return;
+	}
 	if (w11_is_vert()) {
 		w11_place_vert();
 		CreateClockDC();
@@ -2204,6 +2231,7 @@ void MoveWin11ContentBridge(int operation)	//Win11 Type2 (build 22579および�
 		if (b_DebugLog) WriteDebugDLL_New("[for_win11.c] MoveWin11ContentBridge skipped for vertical taskbar.");
 		return;
 	}
+	if (bWin11NativeClockMod) return;
 	if (bWin11LayoutDegraded) {
 		if (b_DebugLog) WriteDebugDLL_New("[for_win11.c] MoveWin11ContentBridge skipped in degraded mode.");
 		return;

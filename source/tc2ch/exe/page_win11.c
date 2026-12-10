@@ -140,6 +140,16 @@ static void EnsureHideClockActionButtons(HWND hDlg)
 			hDlg, (HMENU)(INT_PTR)IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, g_hInst, NULL);
 	}
 
+	/* Dynamic controls follow their resource neighbors in the tab order. */
+	if (hBtnHide) SetWindowPos(hBtnHide, hCheck, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	if (hBtnShow && hBtnHide) SetWindowPos(hBtnShow, hBtnHide, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	{
+		HWND modOn = GetDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON);
+		HWND modLabel = modOn ? GetWindow(modOn, GW_HWNDPREV) : NULL;
+		HWND before = modLabel ? GetWindow(modLabel, GW_HWNDPREV) : NULL;
+		if (hExperimental && before) SetWindowPos(hExperimental, before, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	}
+
 	hFont = (HFONT)SendMessage(hCheck, WM_GETFONT, 0, 0);
 	if (hFont) {
 		if (hBtnHide) SendMessage(hBtnHide, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -771,20 +781,143 @@ static BOOL ab_propose_legacy(AB_POINTS* points)
  return TRUE;
 }
 
+static int w11_map_y(HWND hDlg, int dlu)
+{
+	RECT rect = { 0, 0, 0, dlu };
+	MapDialogRect(hDlg, &rect);
+	return rect.bottom;
+}
+
+/* Vertical scrolling matches the Tooltip page: the page extends below the sheet area. */
+static void w11_init_scroll(HWND hDlg)
+{
+	HWND last = GetDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_OFF);
+	RECT rect, client;
+	SCROLLINFO info;
+
+	if (!last || !GetWindowRect(last, &rect) || !GetClientRect(hDlg, &client)) return;
+	MapWindowPoints(NULL, hDlg, (LPPOINT)&rect, 2);
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+	info.nMax = rect.bottom + w11_map_y(hDlg, 7) - 1;
+	info.nPage = client.bottom - client.top;
+	SetScrollInfo(hDlg, SB_VERT, &info, TRUE);
+}
+
+static void w11_scroll_to(HWND hDlg, int target)
+{
+	SCROLLINFO info;
+	int maxPos, delta;
+
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_ALL;
+	if (!GetScrollInfo(hDlg, SB_VERT, &info)) return;
+	maxPos = info.nMax - (int)info.nPage + 1;
+	if (maxPos < 0) maxPos = 0;
+	if (target < 0) target = 0;
+	if (target > maxPos) target = maxPos;
+	delta = target - info.nPos;
+	if (!delta) return;
+	info.fMask = SIF_POS;
+	info.nPos = target;
+	SetScrollInfo(hDlg, SB_VERT, &info, TRUE);
+	ScrollWindowEx(hDlg, 0, -delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+	UpdateWindow(hDlg);
+}
+
+static void w11_scroll_focus(HWND hDlg, HWND focused)
+{
+	RECT rect, client;
+	int margin, position;
+
+	if (!focused || !GetWindowRect(focused, &rect) || !GetClientRect(hDlg, &client)) return;
+	MapWindowPoints(NULL, hDlg, (LPPOINT)&rect, 2);
+	margin = w11_map_y(hDlg, 3);
+	position = GetScrollPos(hDlg, SB_VERT);
+	if (rect.top < margin) w11_scroll_to(hDlg, position + rect.top - margin);
+	else if (rect.bottom > client.bottom - margin)
+		w11_scroll_to(hDlg, position + rect.bottom - client.bottom + margin);
+}
+
+static void w11_handle_scroll(HWND hDlg, int action)
+{
+	SCROLLINFO info;
+	int target, line;
+
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_ALL;
+	if (!GetScrollInfo(hDlg, SB_VERT, &info)) return;
+	target = info.nPos;
+	line = w11_map_y(hDlg, 16);
+	switch (action) {
+	case SB_LINEUP: target -= line; break;
+	case SB_LINEDOWN: target += line; break;
+	case SB_PAGEUP: target -= (int)info.nPage; break;
+	case SB_PAGEDOWN: target += (int)info.nPage; break;
+	case SB_THUMBTRACK:
+	case SB_THUMBPOSITION: target = info.nTrackPos; break;
+	case SB_TOP: target = 0; break;
+	case SB_BOTTOM: target = info.nMax; break;
+	default: return;
+	}
+	w11_scroll_to(hDlg, target);
+}
+
+/* Only the buttons that change the current state are enabled. The native clock
+   mod is active only while the shell clock is shown. */
+static void w11_show_native(HWND hDlg)
+{
+	BOOL hidden = ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0) != 0;
+	BOOL active = GetMyRegLong("Win11", "NativeClockMod", 0) == 1 && !hidden;
+	EnableDlgItem(hDlg, IDC_WIN11_HIDE_NATIVE_CLOCK, b_exe_Win11Main && !hidden);
+	EnableDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK, b_exe_Win11Main && hidden);
+	EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON, b_exe_Win11Main && !active);
+	EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_OFF, b_exe_Win11Main && active);
+}
+
 INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
-	UNREFERENCED_PARAMETER(wParam);
 	switch(message)
 	{
 		case WM_INITDIALOG:
 			OnInit(hDlg);
+			w11_show_native(hDlg);
+			w11_init_scroll(hDlg);
+			return TRUE;
+		case WM_VSCROLL:
+			if (!lParam) { w11_handle_scroll(hDlg, LOWORD(wParam)); return TRUE; }
+			break;
+		case WM_MOUSEWHEEL:
+			w11_scroll_to(hDlg, GetScrollPos(hDlg, SB_VERT) -
+				(short)HIWORD(wParam) * w11_map_y(hDlg, 16) * 3 / WHEEL_DELTA);
 			return TRUE;
 		case WM_TIMER: case WM_DISPLAYCHANGE:
 			ab_update_buttons(hDlg); return TRUE;
 		case WM_DESTROY:
 			KillTimer(hDlg, 2); return TRUE;
 		case WM_COMMAND:
+			if (lParam && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == CBN_SETFOCUS || HIWORD(wParam) == BN_SETFOCUS))
+				w11_scroll_focus(hDlg, (HWND)lParam);
 			if (LOWORD(wParam) == IDC_WIN11_SIDE_POSITION && HIWORD(wParam) != CBN_SELCHANGE) return TRUE;
+			if (LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_ON || LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_OFF) {
+				BOOL on = LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_ON;
+				LONG previous = GetMyRegLong("Win11", "NativeClockMod", 0);
+				/* On shows the shell clock to carry TClock's clock; Off hides it again. Both restart Explorer. */
+				if (!SetMyRegLong("Win11", "NativeClockMod", on ? 1 : 0)) return TRUE;
+				WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", on ? 0 : 1);
+				CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, on ? BST_UNCHECKED : BST_CHECKED);
+				if (!ApplyHideClockActionElevated(hDlg, on ? 0 : 1)) {
+					SetMyRegLong("Win11", "NativeClockMod", previous);
+					MyMessageBoxW(hDlg,
+						L"Failed to run elevated action.\nPlease approve UAC prompt and try again.",
+						L"TClock-Win11", MB_OK, MB_ICONEXCLAMATION);
+				}
+				else w11_show_native(hDlg);
+				return TRUE;
+			}
 			if (LOWORD(wParam) == IDC_AB_OPEN || LOWORD(wParam) == IDC_AB_HORIZONTAL) {
 				AB_DIALOG state = { 0 };
 				state.profile = LOWORD(wParam) == IDC_AB_OPEN ? AB_SIDE : AB_HORIZONTAL;
@@ -799,13 +932,18 @@ INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 			}
 			if (LOWORD(wParam) == IDC_WIN11_HIDE_NATIVE_CLOCK || LOWORD(wParam) == IDC_WIN11_SHOW_NATIVE_CLOCK) {
 				DWORD hideClock = (LOWORD(wParam) == IDC_WIN11_HIDE_NATIVE_CLOCK) ? 1 : 0;
+				/* Explicit native clock visibility leaves the native clock mod. */
+				LONG previousMod = GetMyRegLong("Win11", "NativeClockMod", 0);
+				SetMyRegLong("Win11", "NativeClockMod", 0);
 				WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", hideClock);
 				CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, hideClock ? BST_CHECKED : BST_UNCHECKED);
 				if (!ApplyHideClockActionElevated(hDlg, hideClock)) {
+					SetMyRegLong("Win11", "NativeClockMod", previousMod);
 					MyMessageBoxW(hDlg,
 						L"Failed to run elevated action.\nPlease approve UAC prompt and try again.",
 						L"TClock-Win11", MB_OK, MB_ICONEXCLAMATION);
 				}
+				else w11_show_native(hDlg);
 				return TRUE;
 			}
 			if (LOWORD(wParam) == IDC_WIN11_SAVE_AUTOBACK_SNAPSHOT) {
@@ -893,6 +1031,8 @@ static void OnInit(HWND hDlg)
 		EnableDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_ENABLE_TRANSPARENCY, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_SIDE_POSITION, FALSE);
+		EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON, FALSE);
+		EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_OFF, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, FALSE);
 		EnableDlgItem(hDlg, IDC_SPG_ETC_CUT_LIMIT, FALSE);

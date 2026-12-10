@@ -19,6 +19,7 @@
 #include <vector>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Composition.h>
@@ -26,6 +27,9 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "ole32.lib")
@@ -335,6 +339,76 @@ struct CacheThread {
     bool queued = false;
 };
 struct Node { InstanceHandle parent = 0; std::wstring type; winrt::weak_ref<Inspectable> weak; };
+
+// Native clock image handed from the original module to the session's shadow copy.
+// Both are copies of this file. The block and its pixels live on the process heap
+// and are freed by whichever side releases the last reference.
+struct NativeChannel {
+    LONG refs;
+    SRWLOCK lock;
+    HANDLE wake;
+    unsigned long long serial;
+    BYTE* pixels; // Premultiplied BGRA, top-down rows.
+    SIZE_T capacity;
+    LONG width, height;
+};
+struct NativeSnapshot {
+    unsigned long long serial = 0;
+    LONG width = 0, height = 0;
+    std::vector<BYTE> pixels;
+};
+NativeChannel* wui_create_channel() {
+    auto channel = static_cast<NativeChannel*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(NativeChannel)));
+    if (!channel) return nullptr;
+    channel->refs = 1; InitializeSRWLock(&channel->lock);
+    channel->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!channel->wake) { HeapFree(GetProcessHeap(), 0, channel); return nullptr; }
+    return channel;
+}
+void wui_release_channel(NativeChannel* channel) {
+    if (channel && !InterlockedDecrement(&channel->refs)) {
+        if (channel->pixels) HeapFree(GetProcessHeap(), 0, channel->pixels);
+        CloseHandle(channel->wake); HeapFree(GetProcessHeap(), 0, channel);
+    }
+}
+// Pixels are copied only when the serial differs from the one already held.
+NativeSnapshot wui_read_channel(NativeChannel* channel, unsigned long long held) {
+    NativeSnapshot snapshot;
+    if (!channel) return snapshot;
+    AcquireSRWLockShared(&channel->lock);
+    try {
+        snapshot.serial = channel->serial;
+        if (snapshot.serial != held && channel->pixels) {
+            snapshot.width = channel->width; snapshot.height = channel->height;
+            snapshot.pixels.assign(channel->pixels,
+                channel->pixels + static_cast<SIZE_T>(channel->width) * channel->height * 4);
+        }
+    } catch (...) { snapshot = NativeSnapshot{}; }
+    ReleaseSRWLockShared(&channel->lock);
+    return snapshot;
+}
+// A local value written over the shell's own; restoration returns exactly that local value.
+struct LocalLease {
+    Inspectable local{nullptr};
+    bool owned = false;
+    // replaced: the shell set its own value over ours, which becomes the value to restore.
+    void Write(FrameworkElement const& element, DependencyProperty const& property, Inspectable const& value,
+        bool replaced = false) {
+        if (!owned || replaced) { local = element.ReadLocalValue(property); owned = true; }
+        element.SetValue(property, value);
+    }
+    void Restore(FrameworkElement const& element, DependencyProperty const& property) {
+        if (!owned) return;
+        if (local == DependencyProperty::UnsetValue()) element.ClearValue(property);
+        else element.SetValue(property, local);
+        local = nullptr; owned = false;
+    }
+};
+struct NativeBlock {
+    winrt::weak_ref<FrameworkElement> element;
+    int64_t token = 0;
+    LocalLease visibility;
+};
 struct Candidate {
     winrt::weak_ref<FrameworkElement> target;
     CoreDispatcher dispatcher{nullptr};
@@ -364,6 +438,258 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
     std::atomic<HRESULT> actionResult{E_PENDING};
     bool actionPending = false;
     Log log;
+    // Native clock mode. Found elements are written under treeLock by the reporting
+    // UI thread; the blocks, data and published bounds belong to that dispatcher.
+    bool nativeMode = false;
+    NativeChannel* nativeChannel = nullptr;
+    winrt::weak_ref<FrameworkElement> nativeFound[2];
+    InstanceHandle nativeHandles[2] = {};
+    CoreDispatcher nativeDispatcher{nullptr};
+    HWND nativeBridge = nullptr;
+    NativeBlock nativeBlocks[2];
+    NativeSnapshot nativeData;
+    unsigned long long nativeHeld = 0, nativeDrawn = 0;
+    winrt::weak_ref<Controls::Panel> nativePanel;
+    Controls::Image nativeImage{nullptr};
+    Media::Imaging::WriteableBitmap nativeBitmap{nullptr};
+    UINT_PTR nativeRect = 0;
+    HANDLE nativeDone = nullptr;
+    // Set when the shell clock elements change; the worker then applies at once.
+    std::atomic<bool> nativeDirty{false};
+    std::atomic<HRESULT> nativeResult{S_OK};
+    HRESULT nativeLogged = S_OK;
+
+    // Called on the reporting UI thread under treeLock.
+    void NativeSelect(int index, InstanceHandle handle) {
+        InstanceHandle cursor = handle, root = 0;
+        for (unsigned depth = 0; cursor && depth < 48; ++depth) {
+            auto found = nodes.find(cursor); if (found == nodes.end()) return;
+            if (found->second.type == L"Windows.UI.Xaml.Hosting.DesktopWindowXamlSource") { root = cursor; break; }
+            cursor = found->second.parent;
+        }
+        auto rootObject = root ? nodes[root].weak.get() : nullptr;
+        if (!rootObject) return;
+        HWND bridge = nullptr;
+        winrt::check_hresult(rootObject.as<IDesktopWindowXamlSourceNative>()->get_WindowHandle(&bridge));
+        // Secondary taskbars report clocks with the same names.
+        if (GetAncestor(bridge, GA_ROOT) != shell) return;
+        auto element = Inspect(handle).as<FrameworkElement>();
+        nativeFound[index] = winrt::make_weak(element);
+        nativeHandles[index] = handle;
+        nativeDispatcher = element.Dispatcher();
+        nativeBridge = bridge;
+        nativeDirty = true;
+        log.Write(L"native-found\tindex=%d\thandle=%llu\ttid=%lu\r\n", index, handle, GetCurrentThreadId());
+    }
+    void NativeRestore(NativeBlock& block) {
+        if (auto element = block.element.get()) {
+            if (block.token) element.UnregisterPropertyChangedCallback(UIElement::VisibilityProperty(), block.token);
+            block.visibility.Restore(element, UIElement::VisibilityProperty());
+        }
+        block = NativeBlock{};
+    }
+    // The shell shows its clock text again on its updates; it is collapsed again at once.
+    // A value the shell wrote over ours becomes the value to restore.
+    void NativeHide(int index, FrameworkElement const& element) {
+        auto& block = nativeBlocks[index];
+        if (!block.token) {
+            block.token = element.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
+                [this, index](DependencyObject const& sender, DependencyProperty const&) {
+                    if (!nativeBlocks[index].visibility.owned ||
+                        sender.as<UIElement>().Visibility() == Visibility::Collapsed) return;
+                    AddRef();
+                    try {
+                        sender.Dispatcher().RunAsync(CoreDispatcherPriority::High, [this, index] {
+                            try {
+                                auto& again = nativeBlocks[index];
+                                if (auto target = again.element.get(); target && again.visibility.owned)
+                                    NativeHide(index, target);
+                            } catch (...) {}
+                            Release();
+                        });
+                    } catch (...) { Release(); }
+                });
+        }
+        auto local = element.ReadLocalValue(UIElement::VisibilityProperty());
+        bool ours = winrt::unbox_value_or<Visibility>(local, Visibility::Visible) == Visibility::Collapsed;
+        if (block.visibility.owned && ours && element.Visibility() == Visibility::Collapsed) return;
+        block.visibility.Write(element, UIElement::VisibilityProperty(),
+            winrt::box_value(Visibility::Collapsed), block.visibility.owned && !ours);
+    }
+    void NativeDetach() {
+        if (auto panel = nativePanel.get()) {
+            uint32_t index = 0;
+            if (nativeImage && panel.Children().IndexOf(nativeImage, index)) panel.Children().RemoveAt(index);
+        }
+        nativePanel = {};
+    }
+    // Shows TClock's composed clock frame in the shell clock panel, one image pixel per screen pixel.
+    void NativeDraw(Controls::Panel const& panel) {
+        auto& data = nativeData;
+        if (data.width <= 0 || data.height <= 0 ||
+            data.pixels.size() != static_cast<size_t>(data.width) * data.height * 4) return;
+        if (nativePanel.get() != panel) NativeDetach();
+        if (!nativeImage) {
+            nativeImage = Controls::Image();
+            nativeImage.Stretch(Media::Stretch::Fill);
+            nativeImage.IsHitTestVisible(false);
+            nativeImage.HorizontalAlignment(HorizontalAlignment::Center);
+            nativeImage.VerticalAlignment(VerticalAlignment::Center);
+        }
+        if (!nativeBitmap || nativeBitmap.PixelWidth() != data.width || nativeBitmap.PixelHeight() != data.height) {
+            nativeBitmap = Media::Imaging::WriteableBitmap(data.width, data.height);
+            nativeImage.Source(nativeBitmap); nativeDrawn = 0;
+        }
+        if (nativeDrawn != data.serial) {
+            auto buffer = nativeBitmap.PixelBuffer();
+            if (buffer.Capacity() < data.pixels.size()) return;
+            memcpy(buffer.data(), data.pixels.data(), data.pixels.size());
+            nativeBitmap.Invalidate(); nativeDrawn = data.serial;
+        }
+        auto root = panel.XamlRoot();
+        double scale = root ? root.RasterizationScale() : 1.0;
+        if (!std::isfinite(scale) || scale <= 0) scale = 1.0;
+        double width = data.width / scale, height = data.height / scale;
+        if (nativeImage.Width() != width || nativeImage.Height() != height) {
+            nativeImage.Width(width); nativeImage.Height(height);
+            log.Write(L"native-image\tw=%ld\th=%ld\tscale=%.3f\tpanel=%.1f\r\n", data.width, data.height, scale, panel.ActualWidth());
+        }
+        uint32_t index = 0;
+        if (!panel.Children().IndexOf(nativeImage, index)) panel.Children().Append(nativeImage);
+        nativePanel = winrt::make_weak(panel);
+        NativeCenter(scale);
+    }
+    // The shell panel sits inside the button padding. The image is moved, without
+    // changing the layout, to the centre of the button on whole physical pixels.
+    // The offset truncates like the clock module's integer division, which places
+    // detached image clocks against the same frame origin.
+    void NativeCenter(double scale) {
+        auto button = NativeButton(nativeImage);
+        if (!button || !nativeImage.IsLoaded() || nativeImage.ActualWidth() <= 0 || button.ActualWidth() <= 0) return;
+        auto shift = nativeImage.RenderTransform().try_as<Media::TranslateTransform>();
+        if (!shift) { shift = Media::TranslateTransform(); nativeImage.RenderTransform(shift); }
+        auto origin = nativeImage.TransformToVisual(button).TransformPoint({0, 0});
+        double baseX = origin.X - shift.X(), baseY = origin.Y - shift.Y();
+        auto pixels = [scale](double value) { return std::llround(value * scale); };
+        double targetX = static_cast<double>((pixels(button.ActualWidth()) - pixels(nativeImage.ActualWidth())) / 2) / scale;
+        double targetY = static_cast<double>((pixels(button.ActualHeight()) - pixels(nativeImage.ActualHeight())) / 2) / scale;
+        double x = std::round((targetX - baseX) * scale) / scale;
+        double y = std::round((targetY - baseY) * scale) / scale;
+        if (shift.X() != x || shift.Y() != y) {
+            shift.X(x); shift.Y(y);
+            log.Write(L"native-center\tbase=%.1f,%.1f\tbutton=%.1fx%.1f\timage=%.1fx%.1f\tshift=%.1f,%.1f\r\n",
+                baseX, baseY, button.ActualWidth(), button.ActualHeight(), nativeImage.ActualWidth(), nativeImage.ActualHeight(), x, y);
+        }
+    }
+    // The shell clock button that holds the given element.
+    static FrameworkElement NativeButton(FrameworkElement const& block) {
+        FrameworkElement button{nullptr}, fallback{nullptr};
+        DependencyObject cursor = block;
+        for (int depth = 0; block && depth < 16; ++depth) {
+            cursor = Media::VisualTreeHelper::GetParent(cursor);
+            auto parent = cursor.try_as<FrameworkElement>(); if (!parent) break;
+            auto type = winrt::get_class_name(parent);
+            if (type == L"SystemTray.OmniButton") { button = parent; break; }
+            if (!fallback && type == L"SystemTray.IconView") fallback = parent;
+        }
+        return button ? button : fallback;
+    }
+    // Publishes the shell clock button bounds so the clock window and its input surface cover it.
+    void NativePublish(FrameworkElement const& block, HWND bridge) {
+        UINT_PTR value = 0;
+        FrameworkElement button = NativeButton(block);
+        RECT task{}, host{};
+        auto root = button ? button.XamlRoot() : nullptr;
+        if (root && button.IsLoaded() && button.Visibility() == Visibility::Visible &&
+            button.ActualWidth() > 0 && button.ActualHeight() > 0 && IsWindow(bridge) &&
+            GetWindowRect(shell, &task) && GetWindowRect(bridge, &host)) {
+            double scale = root.RasterizationScale();
+            auto size = root.Size();
+            if (std::isfinite(scale) && scale > 0 &&
+                std::abs(size.Width * scale - (host.right - host.left)) <= 2 &&
+                std::abs(size.Height * scale - (host.bottom - host.top)) <= 2) {
+                auto point = button.TransformToVisual(nullptr).TransformPoint({0, 0});
+                long long left = std::llround(host.left + point.X * scale) - task.left;
+                long long top = std::llround(host.top + point.Y * scale) - task.top;
+                long long width = std::llround(button.ActualWidth() * scale);
+                long long height = std::llround(button.ActualHeight() * scale);
+                if (left >= 0 && top >= 0 && width > 0 && height > 0 &&
+                    left < 65536 && top < 65536 && width < 65536 && height < 65536)
+                    value = static_cast<UINT_PTR>(left) | static_cast<UINT_PTR>(top) << 16 |
+                        static_cast<UINT_PTR>(width) << 32 | static_cast<UINT_PTR>(height) << 48;
+            }
+        }
+        if (value == nativeRect) return;
+        if (value) SetPropW(clock, WUI_TASKBAR_NATIVE_RECT_PROPERTY, reinterpret_cast<HANDLE>(value));
+        else RemovePropW(clock, WUI_TASKBAR_NATIVE_RECT_PROPERTY);
+        nativeRect = value;
+        PostMessageW(clock, WM_COMMAND, CLOCKM_REQUEST_RECOVERY, CLKR_RELAYOUT_ONLY);
+        log.Write(L"native-rect\tx=%u\ty=%u\tw=%u\th=%u\r\n", static_cast<unsigned>(value & 0xFFFF),
+            static_cast<unsigned>(value >> 16 & 0xFFFF), static_cast<unsigned>(value >> 32 & 0xFFFF),
+            static_cast<unsigned>(value >> 48 & 0xFFFF));
+    }
+    // Runs on the native clock dispatcher.
+    HRESULT NativeApply(bool clear) {
+        FrameworkElement found[2]{nullptr, nullptr}; HWND bridge;
+        AcquireSRWLockShared(&treeLock);
+        for (int i = 0; i < 2; ++i) found[i] = nativeFound[i].get();
+        bridge = nativeBridge;
+        ReleaseSRWLockShared(&treeLock);
+        for (int i = 0; i < 2; ++i) {
+            if (clear || nativeBlocks[i].element.get() != found[i]) {
+                NativeRestore(nativeBlocks[i]);
+                if (!clear && found[i]) nativeBlocks[i].element = winrt::make_weak(found[i]);
+            }
+        }
+        Controls::Panel panel{nullptr};
+        if (!clear && found[0]) {
+            if (auto parent = Media::VisualTreeHelper::GetParent(found[0])) panel = parent.try_as<Controls::Panel>();
+        }
+        if (clear || !panel || nativePanel.get() != panel) NativeDetach();
+        if (clear) { nativeImage = nullptr; nativeBitmap = nullptr; nativeDrawn = 0; }
+        if (clear || !found[0] || !found[1] || !panel) { NativePublish(nullptr, bridge); return S_OK; }
+        // The shell clock stays as it is until the first frame arrives.
+        if (nativeData.width > 0) {
+            NativeHide(0, found[0]); NativeHide(1, found[1]);
+            NativeDraw(panel);
+        }
+        NativePublish(found[0], bridge);
+        return S_OK;
+    }
+    // Worker thread: one synchronous step on the native clock dispatcher.
+    bool NativeRun(bool clear) {
+        CoreDispatcher dispatcher{nullptr};
+        AcquireSRWLockShared(&treeLock); dispatcher = nativeDispatcher; ReleaseSRWLockShared(&treeLock);
+        if (!dispatcher) return true;
+        auto snapshot = std::make_shared<NativeSnapshot>();
+        if (!clear) *snapshot = wui_read_channel(nativeChannel, nativeHeld);
+        if (!snapshot->pixels.empty()) nativeHeld = snapshot->serial;
+        ResetEvent(nativeDone); nativeResult = E_PENDING;
+        AddRef();
+        try {
+            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [this, clear, snapshot] {
+                HRESULT result = S_OK;
+                try {
+                    if (!clear && !snapshot->pixels.empty() && snapshot->serial != nativeData.serial)
+                        nativeData = std::move(*snapshot);
+                    result = NativeApply(clear);
+                } catch (...) { result = winrt::to_hresult(); }
+                nativeResult = result; SetEvent(nativeDone); Release();
+            });
+        } catch (...) {
+            Release(); log.Write(L"native-dispatch-error\thr=0x%08X\r\n", static_cast<unsigned>(winrt::to_hresult()));
+            return !clear;
+        }
+        if (WaitForSingleObject(nativeDone, 5000) != WAIT_OBJECT_0) {
+            log.Write(L"native-timeout\tclear=%d\r\n", clear ? 1 : 0); return false;
+        }
+        HRESULT result = nativeResult.load();
+        if (FAILED(result) && result != nativeLogged) {
+            nativeLogged = result; log.Write(L"native-failed\tclear=%d\thr=0x%08X\r\n", clear ? 1 : 0, static_cast<unsigned>(result));
+        }
+        // An apply error leaves the shell clock usable; a failed restoration keeps the shadow alive.
+        return clear ? SUCCEEDED(result) : true;
+    }
 
     Inspectable Inspect(InstanceHandle handle) {
         Inspectable value{nullptr};
@@ -533,7 +859,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                         }
                         result = lease.ChangeEdge(wui_get_edge(shell), log);
                         if (SUCCEEDED(result))
-                            result = lease.Update(stopping ? 0 : wui_measure_slot(shell, clock), log);
+                            result = lease.Update(stopping || nativeMode ? 0 : wui_measure_slot(shell, clock), log);
                     }
                 } catch (...) { result = winrt::to_hresult(); }
                 actionResult = result; SetEvent(actionDone); Release();
@@ -607,10 +933,13 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                 self->lease.bottomSlot = false;
             }
             SetEvent(self->ready);
+            HANDLE waits[2] = {self->stop, self->nativeMode ? self->nativeChannel->wake : nullptr};
+            DWORD waitCount = waits[1] ? 2 : 1;
+            ULONGLONG nativeLast = 0;
             while (wui_check_windows(self->shell, self->clock)) {
                 DWORD wait = hook
-                    ? MsgWaitForMultipleObjectsEx(1, &self->stop, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                    : WaitForSingleObject(self->stop, 250);
+                    ? MsgWaitForMultipleObjectsEx(waitCount, waits, 250, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                    : WaitForMultipleObjects(waitCount, waits, FALSE, 250);
                 if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
                 MSG msg;
                 while (hook && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -619,6 +948,16 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                 }
                 self->FlushCache();
                 if (self->cacheFailed) break;
+                // The native clock is applied for a new frame or changed shell elements. A
+                // check once a second keeps the button bounds and the image in place.
+                if (self->nativeMode && (wait == WAIT_OBJECT_0 + 1 || self->nativeDirty.exchange(false) ||
+                    GetTickCount64() - nativeLast >= 1000)) {
+                    // Animated frames are applied at most about 30 times a second.
+                    ULONGLONG elapsed = GetTickCount64() - nativeLast;
+                    if (elapsed < 33 && WaitForSingleObject(self->stop, static_cast<DWORD>(33 - elapsed)) == WAIT_OBJECT_0) break;
+                    nativeLast = GetTickCount64();
+                    if (!self->NativeRun(false)) { safe = false; break; }
+                }
                 Candidate next;
                 AcquireSRWLockShared(&self->treeLock); next = self->candidate;
                 ReleaseSRWLockShared(&self->treeLock);
@@ -646,6 +985,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             safe = WaitForSingleObject(self->actionDone, 5000) == WAIT_OBJECT_0;
             if (safe) self->actionPending = false;
         } else safe = true;
+        if (safe && self->nativeMode) safe = self->NativeRun(true);
         if (safe) safe = self->Run(nullptr, true);
         // Attempt removal even when Advise or restoration failed. A failed
         // Unadvise keeps this shadow worker maintaining the still-active cache.
@@ -661,6 +1001,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         self->cacheThreads.clear();
         self->cacheHooks->Release(); self->cacheHooks = nullptr;
         self->service->Release(); self->service = nullptr;
+        wui_release_channel(self->nativeChannel); self->nativeChannel = nullptr;
         self->diagnostics->Release(); self->diagnostics = nullptr;
         ReleaseSRWLockExclusive(&self->treeLock);
         self->log.Write(L"detached\tadvise=0x%08X\r\n", static_cast<unsigned>(advise));
@@ -676,7 +1017,8 @@ public:
     ~Taskbar() {
         if (cacheHooks) cacheHooks->Release();
         if (service) service->Release(); if (diagnostics) diagnostics->Release();
-        for (HANDLE handle : {stop, done, failed, ready, actionDone}) if (handle) CloseHandle(handle);
+        wui_release_channel(nativeChannel);
+        for (HANDLE handle : {stop, done, failed, ready, actionDone, nativeDone}) if (handle) CloseHandle(handle);
         --g_objects;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
@@ -708,8 +1050,14 @@ public:
                 parts.push_back(data.substr(begin, end - begin)); begin = end + 1;
             }
             parts.push_back(data.substr(begin));
-            if (parts.size() != 8 || parts[0] != L"2" || (parts[7] != L"0" && parts[7] != L"1")) return E_INVALIDARG;
-            lease.bottomSlot = parts[7] == L"1";
+            if (parts.size() != 10 || parts[0] != L"3" || (parts[7] != L"0" && parts[7] != L"1") ||
+                (parts[8] != L"0" && parts[8] != L"1")) return E_INVALIDARG;
+            // The session owns the channel reference added by the coordinator.
+            nativeChannel = reinterpret_cast<NativeChannel*>(static_cast<UINT_PTR>(_wcstoui64(parts[9].c_str(), nullptr, 10)));
+            nativeMode = parts[8] == L"1";
+            if (nativeMode && !nativeChannel) return E_INVALIDARG;
+            // The native clock keeps the shell layout: no reservation and no location settling.
+            lease.bottomSlot = parts[7] == L"1" && !nativeMode;
             shell = reinterpret_cast<HWND>(_wcstoui64(parts[1].c_str(), nullptr, 10));
             clock = reinterpret_cast<HWND>(_wcstoui64(parts[2].c_str(), nullptr, 10));
             wchar_t type[64] = {};
@@ -721,7 +1069,8 @@ public:
             failed = OpenEventW(EVENT_MODIFY_STATE, FALSE, parts[5].c_str());
             ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, (parts[3] + L"-ready").c_str());
             actionDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!stop || !done || !failed || !ready || !actionDone) return E_FAIL;
+            nativeDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!stop || !done || !failed || !ready || !actionDone || !nativeDone) return E_FAIL;
             log.Open(parts[6].c_str());
             HRESULT capability = diagnostics->QueryInterface(kCacheHooks, reinterpret_cast<void**>(&cacheHooks));
             log.Write(L"cache-capability\thr=0x%08X\ttid=%lu\r\n", static_cast<unsigned>(capability), GetCurrentThreadId());
@@ -748,8 +1097,17 @@ public:
                     if (element.Name && wcscmp(element.Name, L"SystemTrayFrameGrid") == 0 &&
                         element.Type && wcscmp(element.Type, L"Windows.UI.Xaml.Controls.StackPanel") == 0)
                         Select(element.Handle);
+                    if (nativeMode && element.Name && element.Type &&
+                        wcscmp(element.Type, L"Windows.UI.Xaml.Controls.TextBlock") == 0) {
+                        int index = wcscmp(element.Name, L"TimeInnerTextBlock") == 0 ? 0 :
+                            wcscmp(element.Name, L"DateInnerTextBlock") == 0 ? 1 : -1;
+                        if (index >= 0) NativeSelect(index, element.Handle);
+                    }
                 } else {
                     nodes.erase(element.Handle);
+                    for (int i = 0; i < 2; ++i) if (nativeHandles[i] == element.Handle) {
+                        nativeFound[i] = {}; nativeHandles[i] = 0; nativeDirty = true;
+                    }
                     if (candidate.handle == element.Handle) {
                         candidate.target = {}; candidate.dispatcher = nullptr;
                         candidate.handle = 0; ++candidate.generation;
@@ -784,9 +1142,17 @@ public:
 };
 
 // Original-module coordinator: one session at a time, including restoration.
-struct Request { HWND shell = nullptr, clock = nullptr; unsigned long long epoch = 0; bool bottomSlot = false; };
+struct Request { HWND shell = nullptr, clock = nullptr; unsigned long long epoch = 0; bool bottomSlot = false, native = false; };
 SRWLOCK g_requestLock = SRWLOCK_INIT;
 Request g_request;
+NativeChannel* g_nativeChannel = nullptr;
+NativeChannel* wui_get_channel() {
+    AcquireSRWLockExclusive(&g_requestLock);
+    if (!g_nativeChannel) g_nativeChannel = wui_create_channel();
+    NativeChannel* channel = g_nativeChannel;
+    ReleaseSRWLockExclusive(&g_requestLock);
+    return channel;
+}
 HANDLE g_wake = nullptr;
 bool g_running = false;
 unsigned long long g_failedEpoch = 0;
@@ -831,13 +1197,19 @@ HRESULT wui_begin_session(HMODULE original, const Request& request, Session& ses
     session.ready = CreateEventW(nullptr, TRUE, FALSE, (stopName + L"-ready").c_str());
     if (!session.stop || !session.done || !session.failed || !session.ready) return E_FAIL;
     std::wstring logPath = std::wstring(temp) + stem + L".log";
-    std::wstring data = L"2|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
-        std::to_wstring(reinterpret_cast<UINT_PTR>(request.clock)) + L"|" + stopName + L"|" + doneName + L"|" + failName + L"|" + logPath + (request.bottomSlot ? L"|1" : L"|0");
+    NativeChannel* channel = request.native ? wui_get_channel() : nullptr;
+    if (request.native && !channel) return E_OUTOFMEMORY;
+    std::wstring data = L"3|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
+        std::to_wstring(reinterpret_cast<UINT_PTR>(request.clock)) + L"|" + stopName + L"|" + doneName + L"|" + failName + L"|" + logPath +
+        (request.bottomSlot ? L"|1" : L"|0") + (request.native ? L"|1|" : L"|0|") + std::to_wstring(reinterpret_cast<UINT_PTR>(channel));
     session.shadow = LoadLibraryExW(session.path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!session.shadow) return HRESULT_FROM_WIN32(GetLastError());
     auto configure = reinterpret_cast<Configure>(GetProcAddress(session.shadow, "WuiConfigureTaskbar"));
+    // The shadow releases this reference when its session ends.
+    if (channel) InterlockedIncrement(&channel->refs);
     HRESULT configured = configure ? configure(data.c_str()) : E_NOINTERFACE;
+    if (FAILED(configured)) wui_release_channel(channel);
     session.control.Write(L"shadow-configured\thr=0x%08X\r\n", static_cast<unsigned>(configured));
     if (FAILED(configured)) return configured;
     length = GetSystemDirectoryW(system, _countof(system));
@@ -921,11 +1293,15 @@ void wui_reserve_taskbar(HWND taskbar, HWND clock) {
     if (!wui_check_windows(taskbar, clock)) return;
     AcquireSRWLockExclusive(&g_requestLock);
     bool bottomSlot = GetPropW(clock, WUI_TASKBAR_BOTTOM_PROPERTY) != nullptr;
-    bool changed = g_request.shell != taskbar || g_request.clock != clock || g_request.bottomSlot != bottomSlot;
+    bool native = GetPropW(clock, WUI_TASKBAR_NATIVE_PROPERTY) != nullptr;
+    bool changed = g_request.shell != taskbar || g_request.clock != clock ||
+        g_request.bottomSlot != bottomSlot || g_request.native != native;
     if (changed) {
-        g_request.shell = taskbar; g_request.clock = clock; g_request.bottomSlot = bottomSlot; ++g_request.epoch;
+        g_request.shell = taskbar; g_request.clock = clock; g_request.bottomSlot = bottomSlot;
+        g_request.native = native; ++g_request.epoch;
     }
-    if (!g_running && g_request.epoch != g_failedEpoch && wui_measure_slot(taskbar, clock) > 0) {
+    // The native clock is modified on any edge; the reservation only on side taskbars.
+    if (!g_running && g_request.epoch != g_failedEpoch && (native || wui_measure_slot(taskbar, clock) > 0)) {
         HMODULE module = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(&wui_run_coordinator), &module)) {
@@ -943,6 +1319,28 @@ void wui_release_taskbar(void) {
     g_request.shell = nullptr; g_request.clock = nullptr; ++g_request.epoch;
     if (g_wake) SetEvent(g_wake);
     ReleaseSRWLockExclusive(&g_requestLock);
+}
+void wui_set_native(const BYTE* pixels, LONG width, LONG height) {
+    NativeChannel* channel = wui_get_channel();
+    if (!channel || !pixels || width <= 0 || height <= 0 || width > 8192 || height > 8192) return;
+    SIZE_T bytes = static_cast<SIZE_T>(width) * height * 4;
+    bool changed;
+    AcquireSRWLockExclusive(&channel->lock);
+    changed = !channel->serial || !channel->pixels || channel->width != width || channel->height != height ||
+        memcmp(channel->pixels, pixels, bytes) != 0;
+    if (changed && bytes > channel->capacity) {
+        auto next = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (next) {
+            if (channel->pixels) HeapFree(GetProcessHeap(), 0, channel->pixels);
+            channel->pixels = next; channel->capacity = bytes;
+        } else changed = false;
+    }
+    if (changed) {
+        memcpy(channel->pixels, pixels, bytes);
+        channel->width = width; channel->height = height; ++channel->serial;
+    }
+    ReleaseSRWLockExclusive(&channel->lock);
+    if (changed) SetEvent(channel->wake);
 }
 // Only the coordinator's explicitly loaded, uniquely named shadow calls this.
 // The string is copied before publication; no original-module pointer is retained.

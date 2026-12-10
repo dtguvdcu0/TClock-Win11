@@ -584,6 +584,95 @@ BOOL WINAPI WuiApplySecondary(HWND target,const TC_DISPLAY_BACKEND_RENDER_STATE*
  return TRUE;
 }
 
+static bool wui_is_native(void)
+{
+	return g_wuiTarget && GetPropW(g_wuiTarget, WUI_TASKBAR_NATIVE_PROPERTY) != NULL;
+}
+
+// Draws the clock text over a cleared frame and composes the GDI layer (graph,
+// meters, image clock) under it, exactly as the clock surface shows it.
+static void wui_render_frame(HDC dc, BYTE* pixels, LONG width, LONG height, LONG contentLeft, LONG contentWidth)
+{
+	Gdiplus::Graphics* graphics = NULL;
+	SIZE_T count = (SIZE_T)width * (SIZE_T)height;
+	RECT textArea = {contentLeft, 0, contentLeft + contentWidth, height};
+
+	ZeroMemory(pixels, count * 4u);
+	for (SIZE_T i = 0; i < count; ++i) pixels[(i * 4u) + 3u] = 1;
+	if (g_wuiState.contentVersion == 1 && !g_wuiState.runCount) {
+		textArea = g_wuiState.contentRect;
+		OffsetRect(&textArea, contentLeft, 0);
+	}
+	if (!g_wuiState.textRenderer || !wui_render_text(g_wuiState, textArea, width, height, pixels)) {
+		graphics = new Gdiplus::Graphics(dc);
+		wui_draw_text(*graphics, textArea, g_wuiState);
+		graphics->Flush(Gdiplus::FlushIntentionSync);
+		delete graphics;
+	}
+	GdiFlush();
+	wui_blend_pixels(pixels, width, height, contentLeft, g_wuiLayerPixels, g_wuiLayerWidth, g_wuiLayerHeight);
+}
+
+// Native clock mode: the shell clock shows the composed frame, and this surface stays
+// invisible (alpha 1) over the shell clock button for TClock's mouse and tooltip.
+// Its content never changes, so it is drawn again only when its bounds change.
+static RECT g_wuiNativeShown = {0, 0, 0, 0};
+static void wui_present_native(HWND hwnd)
+{
+	RECT rcWindow, native;
+	SIZE size;
+	POINT ptDst, ptSrc = {0, 0};
+	BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+	HDC hdcScreen;
+
+	if (!wui_get_native_rect(g_wuiTarget, &native)) {
+		if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+		g_wuiPresented.valid = FALSE;
+		SetRectEmpty(&g_wuiNativeShown);
+		return;
+	}
+	if (!GetWindowRect(hwnd, &rcWindow)) return;
+	size.cx = rcWindow.right - rcWindow.left;
+	size.cy = rcWindow.bottom - rcWindow.top;
+	if (size.cx <= 0 || size.cy <= 0) return;
+	if (EqualRect(&rcWindow, &g_wuiNativeShown) && IsWindowVisible(hwnd)) return;
+	SetRectEmpty(&g_wuiNativeShown);
+	g_wuiPresented.valid = FALSE;
+	if (!tbe_ensure_frame(&g_wuiFrame, size.cx, size.cy)) return;
+	GdiFlush();
+	{
+		RGBQUAD* pixels = (RGBQUAD*)g_wuiFrame.pixels;
+		SIZE_T count = (SIZE_T)size.cx * (SIZE_T)size.cy;
+		for (SIZE_T i = 0; i < count; ++i) {
+			pixels[i].rgbBlue = pixels[i].rgbGreen = pixels[i].rgbRed = 0;
+			pixels[i].rgbReserved = 1;
+		}
+	}
+	ptDst.x = rcWindow.left;
+	ptDst.y = rcWindow.top;
+	hdcScreen = GetDC(NULL);
+	if (!hdcScreen) return;
+	if (UpdateLayeredWindow(hwnd, hdcScreen, &ptDst, &size, g_wuiFrame.dc, &ptSrc, 0, &blend, ULW_ALPHA)) {
+		g_wuiPresented.window = rcWindow;
+		g_wuiPresented.valid = TRUE;
+		g_wuiNativeShown = rcWindow;
+	}
+	ReleaseDC(NULL, hdcScreen);
+}
+
+// Hands the composed clock frame at TClock's own clock size to the native clock session.
+// The layer is the full clock frame in this mode, so it gives that size.
+static TBE_FRAME g_wuiNativeFrame = {0};
+static void wui_feed_native(void)
+{
+	LONG width = g_wuiLayerWidth, height = g_wuiLayerHeight;
+
+	if (!wui_is_native() || !g_wuiLayerPixels || width <= 0 || height <= 0) return;
+	if (!tbe_ensure_frame(&g_wuiNativeFrame, width, height)) return;
+	wui_render_frame(g_wuiNativeFrame.dc, (BYTE*)g_wuiNativeFrame.pixels, width, height, 0, width);
+	wui_set_native((const BYTE*)g_wuiNativeFrame.pixels, width, height);
+}
+
 static void wui_present(HWND hwnd, bool timer = false)
 {
 	RECT rcWindow;
@@ -593,15 +682,18 @@ static void wui_present(HWND hwnd, bool timer = false)
 	BLENDFUNCTION blend;
 	HDC hdcScreen = NULL;
 	HDC hdcMem = NULL;
-	Gdiplus::Graphics* pGraphics = NULL;
 	BYTE* pixels = NULL;
-	SIZE_T pixelCount;
 	HWND edgeTaskbar = NULL;
 	RECT cut = {};
 	COLORREF edgeColor;
 
 	if (!timer) g_wuiPresented.valid = FALSE;
 	if (!hwnd || !IsWindow(hwnd)) return;
+	if (wui_is_native()) {
+		wui_present_native(hwnd);
+		return;
+	}
+	SetRectEmpty(&g_wuiNativeShown);
 	{
 		WCHAR targetClass[80];
 		if (GetClassNameW(g_wuiTarget, targetClass, _countof(targetClass)) && !lstrcmpW(targetClass, L"TClockMain"))
@@ -629,33 +721,7 @@ static void wui_present(HWND hwnd, bool timer = false)
 	if (!tbe_ensure_frame(&g_wuiFrame, sizeWindow.cx, sizeWindow.cy)) goto cleanup;
 	hdcMem = g_wuiFrame.dc;
 	pixels = (BYTE*)g_wuiFrame.pixels;
-	ZeroMemory(pixels, (SIZE_T)sizeWindow.cx * (SIZE_T)sizeWindow.cy * 4u);
-	pixelCount = (SIZE_T)sizeWindow.cx * (SIZE_T)sizeWindow.cy;
-	for (SIZE_T pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex) {
-		pixels[(pixelIndex * 4u) + 3u] = 1;
-	}
-
-    {
-        RECT textArea = {g_wuiContentLeft, 0, g_wuiContentLeft + g_wuiContentWidth, sizeWindow.cy};
-        if (g_wuiState.contentVersion == 1 && !g_wuiState.runCount) {
-            textArea = g_wuiState.contentRect;
-            OffsetRect(&textArea, g_wuiContentLeft, 0);
-        }
-        if (!g_wuiState.textRenderer || !wui_render_text(g_wuiState, textArea,
-            sizeWindow.cx, sizeWindow.cy, pixels)) {
-            pGraphics = new Gdiplus::Graphics(hdcMem);
-            wui_draw_text(*pGraphics, textArea, g_wuiState);
-        }
-    }
-
-	if (pGraphics) {
-		pGraphics->Flush(Gdiplus::FlushIntentionSync);
-		delete pGraphics;
-		pGraphics = NULL;
-	}
-	GdiFlush();
-	wui_blend_pixels(pixels, sizeWindow.cx, sizeWindow.cy, g_wuiContentLeft,
-        g_wuiLayerPixels, g_wuiLayerWidth, g_wuiLayerHeight);
+	wui_render_frame(hdcMem, pixels, sizeWindow.cx, sizeWindow.cy, g_wuiContentLeft, g_wuiContentWidth);
 	tbe_write_strip((RGBQUAD*)pixels, sizeWindow.cx, sizeWindow.cy, &cut, edgeColor);
 
 	blend.BlendOp = AC_SRC_OVER;
@@ -672,7 +738,6 @@ static void wui_present(HWND hwnd, bool timer = false)
 	}
 
 cleanup:
-	delete pGraphics;
 	if (hdcScreen) ReleaseDC(NULL, hdcScreen);
 }
 
@@ -1104,6 +1169,7 @@ static LRESULT CALLBACK wui_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 	case WM_DESTROY:
 		wui_release_taskbar();
 		tbe_release_frame(&g_wuiFrame);
+		tbe_release_frame(&g_wuiNativeFrame);
 		tbe_reset_color();
 		ZeroMemory(&g_wuiEdge, sizeof(g_wuiEdge));
 		KillTimer(hwnd, WUI_TIMER_ID);
@@ -1214,6 +1280,7 @@ static BOOL wui_store_state(const TC_DISPLAY_BACKEND_RENDER_STATE* state)
 extern "C" BOOL WINAPI WuiUpdateState(const TC_DISPLAY_BACKEND_RENDER_STATE* state)
 {
 	if (!wui_store_state(state)) return FALSE;
+	wui_feed_native();
 	if (g_wuiHost && IsWindow(g_wuiHost)) wui_present(g_wuiHost);
 	return TRUE;
 }
@@ -1221,6 +1288,7 @@ extern "C" BOOL WINAPI WuiUpdateState(const TC_DISPLAY_BACKEND_RENDER_STATE* sta
 extern "C" BOOL WINAPI WuiApplyState(const TC_DISPLAY_BACKEND_RENDER_STATE* state)
 {
 	if (!wui_store_state(state)) return FALSE;
+	wui_feed_native();
 	if (!g_wuiHost || !IsWindow(g_wuiHost)) return FALSE;
 	wui_place(g_wuiHost);
 	if (wui_sync_order(g_wuiHost)) wui_present(g_wuiHost);

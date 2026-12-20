@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    MSVC 14.52.37025 miscompiles valid code at /O2 (update_ParseVersion in
+    tc2ch/exe/update_notice.cpp always returned false). When that compiler is the
+    default and 14.44.35207 is installed side by side, build with 14.44 instead.
+    Other installations keep their default compiler. Override with
+    /p:TCLOCK_KEEP_DEFAULT_MSVC=1.
+  -->
+  <PropertyGroup>
+    <TClockVCToolsDefaultFile>$(MSBuildExtensionsPath)\..\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt</TClockVCToolsDefaultFile>
+    <TClockVCToolsDefault Condition="Exists('$(TClockVCToolsDefaultFile)')">$([System.IO.File]::ReadAllText('$(TClockVCToolsDefaultFile)').Trim())</TClockVCToolsDefault>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(VCToolsVersion)' == '' and '$(TCLOCK_KEEP_DEFAULT_MSVC)' != '1' and '$(TClockVCToolsDefault)' == '14.52.37025' and Exists('$(MSBuildExtensionsPath)\..\VC\Tools\MSVC\14.44.35207\bin')">
+    <VCToolsVersion>14.44.35207</VCToolsVersion>
+  </PropertyGroup>
+</Project>

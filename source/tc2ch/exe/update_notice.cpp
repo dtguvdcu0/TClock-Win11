@@ -66,19 +66,22 @@ static UpdateState* update_state;
 static wchar_t update_menuText[160];
 
 static bool update_ParseVersion(const wchar_t* text, UpdateVersion& result) {
-    if (!text || !*text) return false;
+    if (!text) return false;
+    // Index-based on purpose: MSVC 14.52.37025 /O2 compiles the pointer-increment
+    // form of this loop into an unconditional 'return false'.
     UpdateVersion value{};
+    size_t pos = 0;
     for (unsigned i = 0; i < 4; ++i) {
-        unsigned digits = 0, n = 0;
-        while (*text >= L'0' && *text <= L'9') {
-            if (++digits > 5) return false;
-            n = n * 10 + (*text++ - L'0');
+        size_t start = pos;
+        unsigned n = 0;
+        while (text[pos] >= L'0' && text[pos] <= L'9') {
+            if (pos - start >= 5) return false;
+            n = n * 10 + static_cast<unsigned>(text[pos++] - L'0');
             if (n > 65535) return false;
         }
-        if (!digits) return false;
+        if (pos == start) return false;
         value.part[i] = n;
-        if (i < 3) { if (*text++ != L'.') return false; }
-        else if (*text) return false;
+        if (text[pos++] != (i < 3 ? L'.' : L'\0')) return false;
     }
     result = value;
     return true;

@@ -212,7 +212,6 @@ COLORREF TextColorFromInfoVal(int infoval);
 void ClearGraphData(void);
 
 void GetTaskbarColor_Win11Type2(BOOL bBoundary);
-static int wui_sanitize(int backend);
 static BOOL wui_draw_probe(HDC hdc);
 static void wui_repaint(void);
 static COLORREF tc_clr(COLORREF col);
@@ -1730,12 +1729,6 @@ static void StartupAutoAdjustPass(void)
 	RedrawTClock();
 }
 
-static int wui_sanitize(int backend)
-{
-	if (backend == TC_DISPLAY_BACKEND_WINUI) return TC_DISPLAY_BACKEND_WINUI;
-	return TC_DISPLAY_BACKEND_GDI;
-}
-
 static BOOL wui_load_dll(void)
 {
 	WCHAR dllDir[MAX_PATH];
@@ -2200,7 +2193,7 @@ static BOOL wui_run_pass(void)
 
 /* Display backend settings are read on settings loads (g_wuiIniValid cleared there), not per draw. */
 static BOOL g_wuiIniValid;
-static int g_wuiIniBackend;
+static BOOL g_wuiIniForceGdi;
 static BOOL g_wuiSideBottom;
 static DWORD g_wuiIniRenderer;
 static BOOL g_wuiIniRendererSet;
@@ -2212,7 +2205,11 @@ static void wui_refresh(BOOL drawing)
 	if (!g_wuiIniValid) {
 		g_wuiSideBottom = GetMyRegLong("Win11", "SideClockBottom", 0) == 1;
 		bWin11NativeClockMod = bWin11Main && GetMyRegLong("Win11", "NativeClockMod", 0) == 1 && !w11_is_clock_hidden();
-		g_wuiIniBackend = (int)GetMyRegLong("Win11", "ExperimentalDisplayBackend", -1);
+		/* WinUI is the display backend; GDI only when ForceGdiDisplay=1 is added to the INI by hand. */
+		g_wuiIniForceGdi = GetMyRegLong("Win11", "ForceGdiDisplay", 0) == 1;
+		/* The former settings-page choice is no longer read; its stale value is removed once. */
+		if (GetMyRegLong("Win11", "ExperimentalDisplayBackend", -1) != -1)
+			DelMyReg_DLL("Win11", "ExperimentalDisplayBackend");
 		g_wuiIniRenderer = (DWORD)GetMyRegLong("Win11", "ExperimentalTextRenderer", -1);
 		g_wuiIniRendererSet = g_wuiIniRenderer != (DWORD)-1;
 		g_wuiIniValid = TRUE;
@@ -2223,15 +2220,12 @@ static void wui_refresh(BOOL drawing)
 		if (bWin11NativeClockMod) SetPropW(hwndClockMain, WUI_TASKBAR_NATIVE_PROPERTY, (HANDLE)(INT_PTR)1);
 		else RemovePropW(hwndClockMain, WUI_TASKBAR_NATIVE_PROPERTY);
 	}
-	backend = wui_sanitize(g_wuiIniBackend == -1 ? TC_DISPLAY_BACKEND_GDI : g_wuiIniBackend);
+	backend = bWin11Main && !g_wuiIniForceGdi ? TC_DISPLAY_BACKEND_WINUI : TC_DISPLAY_BACKEND_GDI;
 	/* The native clock session and its input surface live in the WinUI module. */
 	if (IsVertTaskbar(hwndTaskBarMain) || bWin11NativeClockMod) backend = TC_DISPLAY_BACKEND_WINUI;
 	g_wuiCfg = backend;
 	g_wuiTextRenderer = g_wuiIniRendererSet ? g_wuiIniRenderer : (backend == TC_DISPLAY_BACKEND_WINUI ? 1u : 0u);
 	if (g_wuiTextRenderer > 2) g_wuiTextRenderer = 0;
-	/* The stored backend is normalized once; an unchanged value is not written again. */
-	if (!IsVertTaskbar(hwndTaskBarMain) && !bWin11NativeClockMod && g_wuiIniBackend != backend &&
-		SetMyRegLong("Win11", "ExperimentalDisplayBackend", backend)) g_wuiIniBackend = backend;
 
 	if (g_wuiCfg == TC_DISPLAY_BACKEND_GDI) {
 		g_wuiDllLive = FALSE;

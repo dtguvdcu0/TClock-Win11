@@ -44,9 +44,6 @@ extern int Language_Offset;
 #define IDC_WIN11_HIDE_NATIVE_CLOCK 1930
 #define IDC_WIN11_SHOW_NATIVE_CLOCK 1931
 #endif
-#ifndef IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI
-#define IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI 1932
-#endif
 
 static BOOL ApplyHideClockActionElevated(HWND hDlg, DWORD hideClock)
 {
@@ -73,11 +70,8 @@ static int MapDluY(HWND hDlg, int dluY)
 static void EnsureHideClockActionButtons(HWND hDlg)
 {
 	HWND hCheck;
-	HWND hAlign;
 	HWND hSave;
-	HWND hExperimental;
 	RECT rcCheck;
-	RECT rcAlign;
 	RECT rcSave;
 	HWND hBtnHide;
 	HWND hBtnShow;
@@ -88,39 +82,28 @@ static void EnsureHideClockActionButtons(HWND hDlg)
 	int rowWidth;
 	int btnHeight;
 	int btnTop;
-	int alignHeight;
-	int experimentalTop;
 	const wchar_t* hideLabel;
 	const wchar_t* showLabel;
-	const wchar_t* experimentalLabel;
 
+	/* The hidden checkbox marks the row: the Hide and Show buttons split its width. */
 	hCheck = GetDlgItem(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR);
-	hAlign = GetDlgItem(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT);
 	hSave = GetDlgItem(hDlg, IDC_WIN11_SAVE_AUTOBACK_SNAPSHOT);
-	hExperimental = GetDlgItem(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI);
-	if (!hCheck || !hAlign || !hSave) return;
-	if (GetDlgItem(hDlg, IDC_WIN11_HIDE_NATIVE_CLOCK) && GetDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK) && hExperimental) return;
+	if (!hCheck || !hSave) return;
+	if (GetDlgItem(hDlg, IDC_WIN11_HIDE_NATIVE_CLOCK) && GetDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK)) return;
 	if (!GetWindowRect(hCheck, &rcCheck)) return;
-	if (!GetWindowRect(hAlign, &rcAlign)) return;
 	if (!GetWindowRect(hSave, &rcSave)) return;
 	MapWindowPoints(NULL, hDlg, (LPPOINT)&rcCheck, 2);
-	MapWindowPoints(NULL, hDlg, (LPPOINT)&rcAlign, 2);
 	MapWindowPoints(NULL, hDlg, (LPPOINT)&rcSave, 2);
 	ShowWindow(hCheck, SW_HIDE);
 	rowLeft = rcCheck.left;
 	rowWidth = rcCheck.right - rcCheck.left;
 	gap = 6;
 	btnWidth = (rowWidth - gap) / 2;
-	if (btnWidth < 80) btnWidth = 80;
 	btnHeight = rcSave.bottom - rcSave.top;
 	if (btnHeight <= 0) btnHeight = 14;
 	btnTop = rcCheck.top;
-	alignHeight = rcAlign.bottom - rcAlign.top;
-	if (alignHeight <= 0) alignHeight = 11;
-	experimentalTop = btnTop + MapDluY(hDlg, 42);
 	hideLabel = b_EnglishMenu ? L"Hide" : L"非表示";
 	showLabel = b_EnglishMenu ? L"Show" : L"表示";
-	experimentalLabel = b_EnglishMenu ? L"Display with WinUI (experimental)" : L"WinUIで表示(実験的)";
 
 	hBtnHide = CreateWindowExW(0, L"BUTTON",
 		hideLabel,
@@ -132,29 +115,14 @@ static void EnsureHideClockActionButtons(HWND hDlg)
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
 		rowLeft + btnWidth + gap, btnTop, rowWidth - btnWidth - gap, btnHeight,
 		hDlg, (HMENU)(INT_PTR)IDC_WIN11_SHOW_NATIVE_CLOCK, g_hInst, NULL);
-	if (!hExperimental) {
-		hExperimental = CreateWindowExW(0, L"BUTTON",
-			experimentalLabel,
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-			rcAlign.left, experimentalTop, rcAlign.right - rcAlign.left, alignHeight,
-			hDlg, (HMENU)(INT_PTR)IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, g_hInst, NULL);
-	}
-
 	/* Dynamic controls follow their resource neighbors in the tab order. */
 	if (hBtnHide) SetWindowPos(hBtnHide, hCheck, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	if (hBtnShow && hBtnHide) SetWindowPos(hBtnShow, hBtnHide, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-	{
-		HWND modOn = GetDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON);
-		HWND modLabel = modOn ? GetWindow(modOn, GW_HWNDPREV) : NULL;
-		HWND before = modLabel ? GetWindow(modLabel, GW_HWNDPREV) : NULL;
-		if (hExperimental && before) SetWindowPos(hExperimental, before, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-	}
 
 	hFont = (HFONT)SendMessage(hCheck, WM_GETFONT, 0, 0);
 	if (hFont) {
 		if (hBtnHide) SendMessage(hBtnHide, WM_SETFONT, (WPARAM)hFont, TRUE);
 		if (hBtnShow) SendMessage(hBtnShow, WM_SETFONT, (WPARAM)hFont, TRUE);
-		if (hExperimental) SendMessage(hExperimental, WM_SETFONT, (WPARAM)hFont, TRUE);
 	}
 }
 static DWORD ReadPolicyDword(const char* subkey, const char* valueName, DWORD defval)
@@ -986,7 +954,6 @@ static void OnInit(HWND hDlg)
 	DWORD hideClock;
 	DWORD transparency;
 	BOOL alignLeft;
-	BOOL displayWinUIExperimental;
 
 	b_exe_Win11Main = GetMyRegLong("Status_DoNotEdit", "Win11TClockMain", 9);
 
@@ -997,7 +964,6 @@ static void OnInit(HWND hDlg)
 	hideClock = ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0);
 	transparency = ReadPolicyDword("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "EnableTransparency", 1);
 	alignLeft = (BOOL)GetMyRegLong("Win11", "AlignTaskbarLeft", 1);
-	displayWinUIExperimental = (BOOL)GetMyRegLong("Win11", "ExperimentalDisplayBackend", 0);
 
 	CheckDlgButton(hDlg, IDC_ETC_USE_WIN11NOTIFY, (BOOL)GetMyRegLong("Color_Font", "AutoBackMatchTaskbar", 1));
 	CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, hideClock ? BST_CHECKED : BST_UNCHECKED);
@@ -1019,7 +985,6 @@ static void OnInit(HWND hDlg)
 	ab_create_buttons(hDlg);
 	CheckDlgButton(hDlg, IDC_WIN11_ENABLE_TRANSPARENCY, transparency ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT, alignLeft ? BST_CHECKED : BST_UNCHECKED);
-	CheckDlgButton(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, displayWinUIExperimental ? BST_CHECKED : BST_UNCHECKED);
 
 	SendDlgItemMessage(hDlg, IDC_SPG_ETC_CUT_LIMIT, UDM_SETRANGE, 0, MAKELONG(120, 1));
 	SendDlgItemMessage(hDlg, IDC_SPG_ETC_CUT_LIMIT, UDM_SETPOS, 0, autoBackRefreshSec);
@@ -1034,7 +999,6 @@ static void OnInit(HWND hDlg)
 		EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_OFF, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT, FALSE);
-		EnableDlgItem(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI, FALSE);
 		EnableDlgItem(hDlg, IDC_SPG_ETC_CUT_LIMIT, FALSE);
 		EnableDlgItem(hDlg, IDC_ETC_CUT_LIMIT, FALSE);
 		EnableDlgItem(hDlg, IDC_WIN11_SAVE_AUTOBACK_SNAPSHOT, FALSE);
@@ -1049,7 +1013,6 @@ static BOOL OnApply(HWND hDlg)
 	int autoBackRefreshSec;
 	DWORD transparency;
 	BOOL alignLeft;
-	BOOL displayWinUIExperimental;
 	BOOL notifyExplorer = FALSE;
 	WCHAR iniPath[MAX_PATH];
 	// Decode the existing UTF-8 INI identity once; all transaction paths remain UTF-16.
@@ -1091,8 +1054,6 @@ static BOOL OnApply(HWND hDlg)
 
 	alignLeft = IsDlgButtonChecked(hDlg, IDC_WIN11_TASKBAR_ALIGN_LEFT) ? TRUE : FALSE;
 	SetMyRegLongDef("Win11", "AlignTaskbarLeft", alignLeft);
-	displayWinUIExperimental = IsDlgButtonChecked(hDlg, IDC_WIN11_EXPERIMENTAL_DISPLAY_WINUI) ? TRUE : FALSE;
-	SetMyRegLong("Win11", "ExperimentalDisplayBackend", displayWinUIExperimental ? 1 : 0);
 	if (ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "TaskbarAl", 1) != (DWORD)(alignLeft ? 0 : 1)) {
 		if (alignLeft) WriteTaskbarAlignLeftQuiet();
 		else WriteTaskbarAlignCenterQuiet();

@@ -721,7 +721,7 @@ static void ab_create_buttons(HWND dlg)
    (b_EnglishMenu ? L"Top/bottom..." : L"\u4e0a\u4e0b\u306e\u8a2d\u5b9a...") :
    (b_EnglishMenu ? L"Left/right..." : L"\u5de6\u53f3\u306e\u8a2d\u5b9a...");
   HWND button = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-   rect.left + i * (width + gap), saveRect.top - MapDluY(dlg, 32), width, saveRect.bottom - saveRect.top,
+   rect.left + i * (width + gap), saveRect.top - MapDluY(dlg, 36), width, saveRect.bottom - saveRect.top,
    dlg, (HMENU)(INT_PTR)(i == AB_HORIZONTAL ? IDC_AB_HORIZONTAL : IDC_AB_OPEN), g_hInst, NULL);
   SendMessageW(button, WM_SETFONT, SendMessageW(save, WM_GETFONT, 0, 0), TRUE);
  }
@@ -921,7 +921,7 @@ INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 				}
 				if (saved) {
 					MyMessageBoxW(hDlg,
-						L"現在の自動取得背景色を保存しました。\n固定値として使うには「背景色をタスクバーに自動一致」をOFFにしてください。\n\nSaved current auto-matched background colors.\nTurn off \"Auto match taskbar background\" to use fixed values.",
+						L"自動取得した現在の背景色を保存しました。\n保存した色を使うには「背景色を自動取得する」をオフにしてください。\n\nSaved the current auto-detected background color.\nTurn off \"Auto-detect background color\" to use the saved color.",
 						L"TClock-Win11", MB_OK, MB_ICONINFORMATION);
 				}
 				else {

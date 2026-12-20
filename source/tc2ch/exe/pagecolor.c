@@ -49,6 +49,91 @@ static DWORD GetSpinPos(HWND hDlg, int ctrlId)
 	return (DWORD)(UINT_PTR)SendDlgItemMessage(hDlg, ctrlId, UDM_GETPOS, 0, 0);
 }
 
+static int col_map_y(HWND hDlg, int dlu)
+{
+	RECT rect = { 0, 0, 0, dlu };
+	MapDialogRect(hDlg, &rect);
+	return rect.bottom;
+}
+
+/* Vertical scrolling matches the Tooltip page: the page extends below the sheet area. */
+static void col_init_scroll(HWND hDlg)
+{
+	HWND last = GetDlgItem(hDlg, IDC_LINEHEIGHT);
+	RECT rect, client;
+	SCROLLINFO info;
+
+	if (!last || !GetWindowRect(last, &rect) || !GetClientRect(hDlg, &client)) return;
+	MapWindowPoints(NULL, hDlg, (LPPOINT)&rect, 2);
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+	info.nMax = rect.bottom + col_map_y(hDlg, 7) - 1;
+	info.nPage = client.bottom - client.top;
+	SetScrollInfo(hDlg, SB_VERT, &info, TRUE);
+}
+
+static void col_scroll_to(HWND hDlg, int target)
+{
+	SCROLLINFO info;
+	int maxPos, delta;
+
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_ALL;
+	if (!GetScrollInfo(hDlg, SB_VERT, &info)) return;
+	maxPos = info.nMax - (int)info.nPage + 1;
+	if (maxPos < 0) maxPos = 0;
+	if (target < 0) target = 0;
+	if (target > maxPos) target = maxPos;
+	delta = target - info.nPos;
+	if (!delta) return;
+	info.fMask = SIF_POS;
+	info.nPos = target;
+	SetScrollInfo(hDlg, SB_VERT, &info, TRUE);
+	ScrollWindowEx(hDlg, 0, -delta, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+	UpdateWindow(hDlg);
+}
+
+static void col_scroll_focus(HWND hDlg, HWND focused)
+{
+	RECT rect, client;
+	int margin, position;
+
+	if (!focused || !GetWindowRect(focused, &rect) || !GetClientRect(hDlg, &client)) return;
+	MapWindowPoints(NULL, hDlg, (LPPOINT)&rect, 2);
+	margin = col_map_y(hDlg, 3);
+	position = GetScrollPos(hDlg, SB_VERT);
+	if (rect.top < margin) col_scroll_to(hDlg, position + rect.top - margin);
+	else if (rect.bottom > client.bottom - margin)
+		col_scroll_to(hDlg, position + rect.bottom - client.bottom + margin);
+}
+
+static void col_handle_scroll(HWND hDlg, int action)
+{
+	SCROLLINFO info;
+	int target, line;
+
+	ZeroMemory(&info, sizeof(info));
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_ALL;
+	if (!GetScrollInfo(hDlg, SB_VERT, &info)) return;
+	target = info.nPos;
+	line = col_map_y(hDlg, 16);
+	switch (action) {
+	case SB_LINEUP: target -= line; break;
+	case SB_LINEDOWN: target += line; break;
+	case SB_PAGEUP: target -= (int)info.nPage; break;
+	case SB_PAGEDOWN: target += (int)info.nPage; break;
+	case SB_THUMBTRACK:
+	case SB_THUMBPOSITION: target = info.nTrackPos; break;
+	case SB_TOP: target = 0; break;
+	case SB_BOTTOM: target = info.nMax; break;
+	default: return;
+	}
+	col_scroll_to(hDlg, target);
+}
+
 /*------------------------------------------------
   Dialog procedure
 --------------------------------------------------*/
@@ -59,6 +144,15 @@ BOOL CALLBACK PageColorProc(HWND hDlg, UINT message,
 	{
 		case WM_INITDIALOG:
 			OnInit(hDlg);
+			col_init_scroll(hDlg);
+			return TRUE;
+		/* Spin controls also send WM_VSCROLL, with their window in lParam. */
+		case WM_VSCROLL:
+			if (!lParam) { col_handle_scroll(hDlg, LOWORD(wParam)); return TRUE; }
+			break;
+		case WM_MOUSEWHEEL:
+			col_scroll_to(hDlg, GetScrollPos(hDlg, SB_VERT) -
+				(short)HIWORD(wParam) * col_map_y(hDlg, 16) * 3 / WHEEL_DELTA);
 			return TRUE;
 		case WM_MEASUREITEM:
 			OnMeasureItemColorCombo(lParam);
@@ -70,6 +164,8 @@ BOOL CALLBACK PageColorProc(HWND hDlg, UINT message,
 		{
 			WORD id, code;
 			id = LOWORD(wParam); code = HIWORD(wParam);
+			if (lParam && (code == EN_SETFOCUS || code == CBN_SETFOCUS || code == BN_SETFOCUS))
+				col_scroll_focus(hDlg, (HWND)lParam);
 			switch(id)
 			{
 			case IDC_FONT:

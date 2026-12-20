@@ -1186,6 +1186,8 @@ static LRESULT clk_request_relayout(void)
 	}
 
 	SetMainClockOnTasktray_Win11();
+	/* Native clock bounds of secondary taskbars arrive through the main clock window. */
+	if (bWin11NativeClockMod && bEnableSubClks) SetAllSubClocks();
 	PostMessage(hwndClockMain, CLOCKM_MOVEWIN11CONTENTBRIDGE, 1, 0);
 	return 1;
 }
@@ -7102,6 +7104,8 @@ void DrawClockSub(HDC hdc, SYSTEMTIME* pt, int beat100)
 	for (int i = 0; i < MAX_SUBSCREEN; i++) {
 		if (bEnableSpecificSubClk[i]) {
             if (g_wuiSubOnly && g_wuiSubReady[i]) continue;
+            /* Native clock mode: only the WinUI surface feeds the shell clock; no GDI sub clock. */
+            if (bWin11Sub && bWin11NativeClockMod) continue;
             RECT source;SIZE frame;
             ext_get_source(hwndClockSubClk[i],&source);
             ext_get_frame(hwndClockSubClk[i],widthSubClock[i],heightSubClock[i],&frame);
@@ -9203,6 +9207,12 @@ static BOOL ext_publish_hosts(const RECT* slot)
             SetRect(&sub->bounds,left,top,left+width,top+height);
             SetRect(&sub->slot,MulDiv(slot->left,cx,widthMainClockFrame),MulDiv(slot->top,cy,heightMainClockFrame),
                 MulDiv(slot->right,cx,widthMainClockFrame),MulDiv(slot->bottom,cy,heightMainClockFrame));
+            /* A native secondary clock window covers the shell button; its frame is centred in it. */
+            if(bWin11Sub && bWin11NativeClockMod){
+                UINT_PTR native=(UINT_PTR)GetPropW(hwndClockSubClk[i],WUI_TASKBAR_NATIVE_SIZE_PROPERTY);
+                int dx=(client.right-(int)(native&0xFFFF))/2,dy=(client.bottom-(int)((native>>16)&0xFFFF))/2;
+                if(native){OffsetRect(&sub->bounds,dx,dy);OffsetRect(&sub->slot,dx,dy);}
+            }
         }
     }
     data.dwData=EXT_DETACH_DATA;data.cbData=sizeof(packet);data.lpData=&packet;

@@ -412,9 +412,15 @@ struct WUI_SECONDARY {
  TBE_FRAME background, scaled, frame;
  TBE_REGION region;
  TBE_COLOR edge;
+ // Native clock mode: the frame handed to the taskbar's shell clock, that taskbar,
+ // and the bounds of the invisible input surface last drawn.
+ TBE_FRAME native;
+ HWND nativeTaskbar;
+ RECT nativeShown;
  WUI_SECONDARY* next;
 };
 static WUI_SECONDARY* g_wuiSecondaries = NULL;
+static bool wui_is_native(void);
 
 static void wui_scale_secondary(TC_DISPLAY_BACKEND_RENDER_STATE& state, const RECT& source, LONG width, LONG height)
 {
@@ -439,23 +445,19 @@ static void wui_scale_secondary(TC_DISPLAY_BACKEND_RENDER_STATE& state, const RE
  state.layerPixels = NULL;
 }
 
-static BOOL wui_present_secondary(WUI_SECONDARY* host)
+// Composes the secondary frame at the given size: text at that size over the scaled layer.
+static BOOL wui_compose_secondary(WUI_SECONDARY* host, TBE_FRAME* frame, LONG width, LONG height)
 {
- RECT bounds, cut;
- if (!IsWindow(host->target) || GetPropW(host->target,WUI_SECONDARY_PROP)!=host->window ||
-     !GetWindowRect(host->target,&bounds)) return FALSE;
- LONG width=bounds.right-bounds.left, height=bounds.bottom-bounds.top;
- if (width<=0 || height<=0 || width>8192 || height>8192 || !host->background.pixels) return FALSE;
- if (!tbe_ensure_frame(&host->frame,width,height) || !tbe_ensure_frame(&host->scaled,width,height)) return FALSE;
+ if (!tbe_ensure_frame(frame,width,height) || !tbe_ensure_frame(&host->scaled,width,height)) return FALSE;
  TC_DISPLAY_BACKEND_RENDER_STATE state=host->state;
  wui_scale_secondary(state,host->source,width,height);
- BYTE* pixels=(BYTE*)host->frame.pixels;
+ BYTE* pixels=(BYTE*)frame->pixels;
  ZeroMemory(pixels,(SIZE_T)width*height*4u);
  for (SIZE_T i=0;i<(SIZE_T)width*height;++i) pixels[i*4+3]=1;
  RECT textArea={0,0,width,height};
  if (!state.runCount) textArea=state.contentRect;
  if (!state.textRenderer || !wui_render_text(state,textArea,width,height,pixels)) {
-  Gdiplus::Graphics graphics(host->frame.dc);
+  Gdiplus::Graphics graphics(frame->dc);
   wui_draw_text(graphics,textArea,state);
   graphics.Flush(Gdiplus::FlushIntentionSync);
  }
@@ -474,6 +476,56 @@ static BOOL wui_present_secondary(WUI_SECONDARY* host)
   graphics.Flush(Gdiplus::FlushIntentionSync);
  }
  wui_blend_pixels(pixels,width,height,0,(const BYTE*)host->scaled.pixels,width,height);
+ return TRUE;
+}
+
+// Native clock mode: the frame, at the size the clock module set on the secondary clock
+// window, goes to the shell clock of that taskbar. This surface stays invisible (alpha 1)
+// over the secondary clock window, which covers that shell clock, for TClock's mouse and
+// tooltip. Its content never changes, so it is drawn again only when its bounds change.
+static BOOL wui_present_secondary_native(WUI_SECONDARY* host, const RECT& bounds)
+{
+ UINT_PTR packed=(UINT_PTR)GetPropW(host->target,WUI_TASKBAR_NATIVE_SIZE_PROPERTY);
+ LONG width=(LONG)(packed&0xFFFF), height=(LONG)((packed>>16)&0xFFFF);
+ HWND taskbar=tbe_find_taskbar(host->target);
+ RECT native;
+ if (!taskbar || width<=0 || height<=0 || !wui_compose_secondary(host,&host->native,width,height)) return FALSE;
+ if (host->nativeTaskbar && host->nativeTaskbar!=taskbar) wui_clear_native_sub(host->nativeTaskbar);
+ host->nativeTaskbar=taskbar;
+ wui_set_native_sub(taskbar,host->target,(const BYTE*)host->native.pixels,width,height);
+ if (!wui_get_native_rect(host->target,&native)) {
+  if (IsWindowVisible(host->window)) ShowWindow(host->window,SW_HIDE);
+  SetRectEmpty(&host->nativeShown);
+  return TRUE;
+ }
+ if (!EqualRect(&bounds,&host->nativeShown) || !IsWindowVisible(host->window)) {
+  LONG cx=bounds.right-bounds.left, cy=bounds.bottom-bounds.top;
+  SetRectEmpty(&host->nativeShown);
+  if (!tbe_ensure_frame(&host->frame,cx,cy)) return FALSE;
+  RGBQUAD* pixels=(RGBQUAD*)host->frame.pixels;
+  for (SIZE_T i=0;i<(SIZE_T)cx*cy;++i) {
+   pixels[i].rgbBlue=pixels[i].rgbGreen=pixels[i].rgbRed=0;
+   pixels[i].rgbReserved=1;
+  }
+  POINT destination={bounds.left,bounds.top}, origin={0,0};SIZE size={cx,cy};
+  BLENDFUNCTION blend={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+  if (!UpdateLayeredWindow(host->window,NULL,&destination,&size,host->frame.dc,&origin,0,&blend,ULW_ALPHA)) return FALSE;
+  host->nativeShown=bounds;
+ }
+ if (tbs_can_present(host->target,taskbar)) tbs_sync_order(host->window,taskbar);
+ else ShowWindow(host->window,SW_HIDE);
+ return TRUE;
+}
+
+static BOOL wui_present_secondary(WUI_SECONDARY* host)
+{
+ RECT bounds, cut;
+ if (!IsWindow(host->target) || GetPropW(host->target,WUI_SECONDARY_PROP)!=host->window ||
+     !GetWindowRect(host->target,&bounds)) return FALSE;
+ LONG width=bounds.right-bounds.left, height=bounds.bottom-bounds.top;
+ if (width<=0 || height<=0 || width>8192 || height>8192 || !host->background.pixels) return FALSE;
+ if (wui_is_native()) return wui_present_secondary_native(host,bounds);
+ if (!wui_compose_secondary(host,&host->frame,width,height)) return FALSE;
  HWND taskbar=tbe_find_taskbar(host->target);
  COLORREF edge=tbe_sample_color(NULL,host->target,taskbar,&cut,&host->edge);
  tbe_write_strip(host->frame.pixels,width,height,&cut,edge);
@@ -517,10 +569,12 @@ static LRESULT CALLBACK wui_secondary_proc(HWND window,UINT message,WPARAM wPara
  case WM_NCDESTROY:{
   KillTimer(window,WUI_TIMER_ID);
   if (GetPropW(host->target,WUI_SECONDARY_PROP)==window) RemovePropW(host->target,WUI_SECONDARY_PROP);
+  if (host->nativeTaskbar) wui_clear_native_sub(host->nativeTaskbar);
   WUI_SECONDARY** link=&g_wuiSecondaries;
   while (*link && *link!=host) link=&(*link)->next;
   if (*link) *link=host->next;
   tbe_release_frame(&host->background);tbe_release_frame(&host->scaled);tbe_release_frame(&host->frame);
+  tbe_release_frame(&host->native);
   SetWindowLongPtrW(window,GWLP_USERDATA,0);delete host;
   return DefWindowProcW(window,message,wParam,lParam);
  }

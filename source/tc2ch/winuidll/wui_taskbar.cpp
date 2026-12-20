@@ -340,19 +340,29 @@ struct CacheThread {
 };
 struct Node { InstanceHandle parent = 0; std::wstring type; winrt::weak_ref<Inspectable> weak; };
 
-// Native clock image handed from the original module to the session's shadow copy.
+// Native clock images handed from the original module to the session's shadow copy.
 // Both are copies of this file. The block and its pixels live on the process heap
-// and are freed by whichever side releases the last reference.
-struct NativeChannel {
-    LONG refs;
-    SRWLOCK lock;
-    HANDLE wake;
+// and are freed by whichever side releases the last reference. Frame 0 belongs to
+// the main taskbar; the others to secondary taskbars, keyed by the taskbar window.
+// The secondary count matches the clock module's MAX_SUBSCREEN.
+constexpr int kNativeFrames = 1 + 8;
+struct NativeFrame {
+    HWND taskbar, target;
     unsigned long long serial;
     BYTE* pixels; // Premultiplied BGRA, top-down rows.
     SIZE_T capacity;
     LONG width, height;
 };
+struct NativeChannel {
+    LONG refs;
+    SRWLOCK lock;
+    HANDLE wake;
+    unsigned long long serial; // Last serial given to any frame.
+    NativeFrame frames[kNativeFrames];
+};
 struct NativeSnapshot {
+    bool present = false;
+    HWND target = nullptr;
     unsigned long long serial = 0;
     LONG width = 0, height = 0;
     std::vector<BYTE> pixels;
@@ -367,21 +377,27 @@ NativeChannel* wui_create_channel() {
 }
 void wui_release_channel(NativeChannel* channel) {
     if (channel && !InterlockedDecrement(&channel->refs)) {
-        if (channel->pixels) HeapFree(GetProcessHeap(), 0, channel->pixels);
+        for (auto& frame : channel->frames) if (frame.pixels) HeapFree(GetProcessHeap(), 0, frame.pixels);
         CloseHandle(channel->wake); HeapFree(GetProcessHeap(), 0, channel);
     }
 }
-// Pixels are copied only when the serial differs from the one already held.
-NativeSnapshot wui_read_channel(NativeChannel* channel, unsigned long long held) {
+// The main frame for no taskbar. Pixels are copied only when the serial differs
+// from the one already held.
+NativeSnapshot wui_read_channel(NativeChannel* channel, HWND taskbar, unsigned long long held) {
     NativeSnapshot snapshot;
     if (!channel) return snapshot;
     AcquireSRWLockShared(&channel->lock);
     try {
-        snapshot.serial = channel->serial;
-        if (snapshot.serial != held && channel->pixels) {
-            snapshot.width = channel->width; snapshot.height = channel->height;
-            snapshot.pixels.assign(channel->pixels,
-                channel->pixels + static_cast<SIZE_T>(channel->width) * channel->height * 4);
+        const NativeFrame* frame = taskbar ? nullptr : &channel->frames[0];
+        for (int i = 1; taskbar && !frame && i < kNativeFrames; ++i)
+            if (channel->frames[i].taskbar == taskbar) frame = &channel->frames[i];
+        if (frame && frame->serial) {
+            snapshot.present = true; snapshot.target = frame->target; snapshot.serial = frame->serial;
+            if (snapshot.serial != held && frame->pixels) {
+                snapshot.width = frame->width; snapshot.height = frame->height;
+                snapshot.pixels.assign(frame->pixels,
+                    frame->pixels + static_cast<SIZE_T>(frame->width) * frame->height * 4);
+            }
         }
     } catch (...) { snapshot = NativeSnapshot{}; }
     ReleaseSRWLockShared(&channel->lock);
@@ -438,28 +454,38 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
     std::atomic<HRESULT> actionResult{E_PENDING};
     bool actionPending = false;
     Log log;
-    // Native clock mode. Found elements are written under treeLock by the reporting
-    // UI thread; the blocks, data and published bounds belong to that dispatcher.
+    // Native clock mode, one slot per taskbar: slot 0 is the main taskbar, the others
+    // are secondary taskbars. The taskbar, found elements and dispatcher are written
+    // under treeLock by the reporting UI thread; blocks, data and published bounds
+    // belong to that dispatcher; held serials belong to the worker.
+    struct NativeSlot {
+        HWND taskbar = nullptr;
+        winrt::weak_ref<FrameworkElement> found[2];
+        InstanceHandle handles[2] = {};
+        CoreDispatcher dispatcher{nullptr};
+        HWND bridge = nullptr;
+        NativeBlock blocks[2];
+        NativeSnapshot data;
+        unsigned long long drawn = 0;
+        winrt::weak_ref<Controls::Panel> panel;
+        Controls::Image image{nullptr};
+        Media::Imaging::WriteableBitmap bitmap{nullptr};
+        HWND rectTarget = nullptr;
+        UINT_PTR rect = 0;
+        HWND heldTaskbar = nullptr;
+        unsigned long long held = 0;
+    };
     bool nativeMode = false;
     NativeChannel* nativeChannel = nullptr;
-    winrt::weak_ref<FrameworkElement> nativeFound[2];
-    InstanceHandle nativeHandles[2] = {};
-    CoreDispatcher nativeDispatcher{nullptr};
-    HWND nativeBridge = nullptr;
-    NativeBlock nativeBlocks[2];
-    NativeSnapshot nativeData;
-    unsigned long long nativeHeld = 0, nativeDrawn = 0;
-    winrt::weak_ref<Controls::Panel> nativePanel;
-    Controls::Image nativeImage{nullptr};
-    Media::Imaging::WriteableBitmap nativeBitmap{nullptr};
-    UINT_PTR nativeRect = 0;
+    NativeSlot nativeSlots[kNativeFrames];
     HANDLE nativeDone = nullptr;
     // Set when the shell clock elements change; the worker then applies at once.
     std::atomic<bool> nativeDirty{false};
     std::atomic<HRESULT> nativeResult{S_OK};
     HRESULT nativeLogged = S_OK;
 
-    // Called on the reporting UI thread under treeLock.
+    // Called on the reporting UI thread under treeLock. A clock belongs to the main
+    // taskbar or to a secondary taskbar by the root window of its XAML island.
     void NativeSelect(int index, InstanceHandle handle) {
         InstanceHandle cursor = handle, root = 0;
         for (unsigned depth = 0; cursor && depth < 48; ++depth) {
@@ -471,15 +497,25 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         if (!rootObject) return;
         HWND bridge = nullptr;
         winrt::check_hresult(rootObject.as<IDesktopWindowXamlSourceNative>()->get_WindowHandle(&bridge));
-        // Secondary taskbars report clocks with the same names.
-        if (GetAncestor(bridge, GA_ROOT) != shell) return;
+        HWND taskbar = GetAncestor(bridge, GA_ROOT);
+        int slot = taskbar == shell ? 0 : -1;
+        wchar_t name[32];
+        if (slot < 0 && taskbar && GetClassNameW(taskbar, name, ARRAYSIZE(name)) &&
+            wcscmp(name, L"Shell_SecondaryTrayWnd") == 0) {
+            for (int i = 1; slot < 0 && i < kNativeFrames; ++i) if (nativeSlots[i].taskbar == taskbar) slot = i;
+            for (int i = 1; slot < 0 && i < kNativeFrames; ++i) if (!nativeSlots[i].taskbar) slot = i;
+        }
+        if (slot < 0) return;
         auto element = Inspect(handle).as<FrameworkElement>();
-        nativeFound[index] = winrt::make_weak(element);
-        nativeHandles[index] = handle;
-        nativeDispatcher = element.Dispatcher();
-        nativeBridge = bridge;
+        auto& state = nativeSlots[slot];
+        state.taskbar = taskbar;
+        state.found[index] = winrt::make_weak(element);
+        state.handles[index] = handle;
+        state.dispatcher = element.Dispatcher();
+        state.bridge = bridge;
         nativeDirty = true;
-        log.Write(L"native-found\tindex=%d\thandle=%llu\ttid=%lu\r\n", index, handle, GetCurrentThreadId());
+        log.Write(L"native-found\tslot=%d\tindex=%d\thandle=%llu\ttaskbar=0x%p\ttid=%lu\r\n",
+            slot, index, handle, taskbar, GetCurrentThreadId());
     }
     void NativeRestore(NativeBlock& block) {
         if (auto element = block.element.get()) {
@@ -490,20 +526,20 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
     }
     // The shell shows its clock text again on its updates; it is collapsed again at once.
     // A value the shell wrote over ours becomes the value to restore.
-    void NativeHide(int index, FrameworkElement const& element) {
-        auto& block = nativeBlocks[index];
+    void NativeHide(int slot, int index, FrameworkElement const& element) {
+        auto& block = nativeSlots[slot].blocks[index];
         if (!block.token) {
             block.token = element.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
-                [this, index](DependencyObject const& sender, DependencyProperty const&) {
-                    if (!nativeBlocks[index].visibility.owned ||
+                [this, slot, index](DependencyObject const& sender, DependencyProperty const&) {
+                    if (!nativeSlots[slot].blocks[index].visibility.owned ||
                         sender.as<UIElement>().Visibility() == Visibility::Collapsed) return;
                     AddRef();
                     try {
-                        sender.Dispatcher().RunAsync(CoreDispatcherPriority::High, [this, index] {
+                        sender.Dispatcher().RunAsync(CoreDispatcherPriority::High, [this, slot, index] {
                             try {
-                                auto& again = nativeBlocks[index];
+                                auto& again = nativeSlots[slot].blocks[index];
                                 if (auto target = again.element.get(); target && again.visibility.owned)
-                                    NativeHide(index, target);
+                                    NativeHide(slot, index, target);
                             } catch (...) {}
                             Release();
                         });
@@ -516,69 +552,73 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         block.visibility.Write(element, UIElement::VisibilityProperty(),
             winrt::box_value(Visibility::Collapsed), block.visibility.owned && !ours);
     }
-    void NativeDetach() {
-        if (auto panel = nativePanel.get()) {
+    void NativeDetach(NativeSlot& state) {
+        if (auto panel = state.panel.get()) {
             uint32_t index = 0;
-            if (nativeImage && panel.Children().IndexOf(nativeImage, index)) panel.Children().RemoveAt(index);
+            if (state.image && panel.Children().IndexOf(state.image, index)) panel.Children().RemoveAt(index);
         }
-        nativePanel = {};
+        state.panel = {};
     }
     // Shows TClock's composed clock frame in the shell clock panel, one image pixel per screen pixel.
-    void NativeDraw(Controls::Panel const& panel) {
-        auto& data = nativeData;
+    void NativeDraw(int slot, Controls::Panel const& panel) {
+        auto& state = nativeSlots[slot];
+        auto& data = state.data;
         if (data.width <= 0 || data.height <= 0 ||
             data.pixels.size() != static_cast<size_t>(data.width) * data.height * 4) return;
-        if (nativePanel.get() != panel) NativeDetach();
-        if (!nativeImage) {
-            nativeImage = Controls::Image();
-            nativeImage.Stretch(Media::Stretch::Fill);
-            nativeImage.IsHitTestVisible(false);
-            nativeImage.HorizontalAlignment(HorizontalAlignment::Center);
-            nativeImage.VerticalAlignment(VerticalAlignment::Center);
+        if (state.panel.get() != panel) NativeDetach(state);
+        if (!state.image) {
+            state.image = Controls::Image();
+            state.image.Stretch(Media::Stretch::Fill);
+            state.image.IsHitTestVisible(false);
+            state.image.HorizontalAlignment(HorizontalAlignment::Center);
+            state.image.VerticalAlignment(VerticalAlignment::Center);
         }
-        if (!nativeBitmap || nativeBitmap.PixelWidth() != data.width || nativeBitmap.PixelHeight() != data.height) {
-            nativeBitmap = Media::Imaging::WriteableBitmap(data.width, data.height);
-            nativeImage.Source(nativeBitmap); nativeDrawn = 0;
+        if (!state.bitmap || state.bitmap.PixelWidth() != data.width || state.bitmap.PixelHeight() != data.height) {
+            state.bitmap = Media::Imaging::WriteableBitmap(data.width, data.height);
+            state.image.Source(state.bitmap); state.drawn = 0;
         }
-        if (nativeDrawn != data.serial) {
-            auto buffer = nativeBitmap.PixelBuffer();
+        if (state.drawn != data.serial) {
+            auto buffer = state.bitmap.PixelBuffer();
             if (buffer.Capacity() < data.pixels.size()) return;
             memcpy(buffer.data(), data.pixels.data(), data.pixels.size());
-            nativeBitmap.Invalidate(); nativeDrawn = data.serial;
+            state.bitmap.Invalidate(); state.drawn = data.serial;
         }
         auto root = panel.XamlRoot();
         double scale = root ? root.RasterizationScale() : 1.0;
         if (!std::isfinite(scale) || scale <= 0) scale = 1.0;
         double width = data.width / scale, height = data.height / scale;
-        if (nativeImage.Width() != width || nativeImage.Height() != height) {
-            nativeImage.Width(width); nativeImage.Height(height);
-            log.Write(L"native-image\tw=%ld\th=%ld\tscale=%.3f\tpanel=%.1f\r\n", data.width, data.height, scale, panel.ActualWidth());
+        auto differs = [](double a, double b) { return !(std::abs(a - b) < 0.01); };
+        if (differs(state.image.Width(), width) || differs(state.image.Height(), height)) {
+            state.image.Width(width); state.image.Height(height);
+            log.Write(L"native-image\tslot=%d\tw=%ld\th=%ld\tscale=%.3f\tpanel=%.1f\r\n",
+                slot, data.width, data.height, scale, panel.ActualWidth());
         }
         uint32_t index = 0;
-        if (!panel.Children().IndexOf(nativeImage, index)) panel.Children().Append(nativeImage);
-        nativePanel = winrt::make_weak(panel);
-        NativeCenter(scale);
+        if (!panel.Children().IndexOf(state.image, index)) panel.Children().Append(state.image);
+        state.panel = winrt::make_weak(panel);
+        NativeCenter(slot, scale);
     }
     // The shell panel sits inside the button padding. The image is moved, without
     // changing the layout, to the centre of the button on whole physical pixels.
     // The offset truncates like the clock module's integer division, which places
     // detached image clocks against the same frame origin.
-    void NativeCenter(double scale) {
-        auto button = NativeButton(nativeImage);
-        if (!button || !nativeImage.IsLoaded() || nativeImage.ActualWidth() <= 0 || button.ActualWidth() <= 0) return;
-        auto shift = nativeImage.RenderTransform().try_as<Media::TranslateTransform>();
-        if (!shift) { shift = Media::TranslateTransform(); nativeImage.RenderTransform(shift); }
-        auto origin = nativeImage.TransformToVisual(button).TransformPoint({0, 0});
+    void NativeCenter(int slot, double scale) {
+        auto& image = nativeSlots[slot].image;
+        auto button = NativeButton(image);
+        if (!button || !image.IsLoaded() || image.ActualWidth() <= 0 || button.ActualWidth() <= 0) return;
+        auto shift = image.RenderTransform().try_as<Media::TranslateTransform>();
+        if (!shift) { shift = Media::TranslateTransform(); image.RenderTransform(shift); }
+        auto origin = image.TransformToVisual(button).TransformPoint({0, 0});
         double baseX = origin.X - shift.X(), baseY = origin.Y - shift.Y();
         auto pixels = [scale](double value) { return std::llround(value * scale); };
-        double targetX = static_cast<double>((pixels(button.ActualWidth()) - pixels(nativeImage.ActualWidth())) / 2) / scale;
-        double targetY = static_cast<double>((pixels(button.ActualHeight()) - pixels(nativeImage.ActualHeight())) / 2) / scale;
+        double targetX = static_cast<double>((pixels(button.ActualWidth()) - pixels(image.ActualWidth())) / 2) / scale;
+        double targetY = static_cast<double>((pixels(button.ActualHeight()) - pixels(image.ActualHeight())) / 2) / scale;
         double x = std::round((targetX - baseX) * scale) / scale;
         double y = std::round((targetY - baseY) * scale) / scale;
-        if (shift.X() != x || shift.Y() != y) {
+        if (!(std::abs(shift.X() - x) < 0.01) || !(std::abs(shift.Y() - y) < 0.01)) {
             shift.X(x); shift.Y(y);
-            log.Write(L"native-center\tbase=%.1f,%.1f\tbutton=%.1fx%.1f\timage=%.1fx%.1f\tshift=%.1f,%.1f\r\n",
-                baseX, baseY, button.ActualWidth(), button.ActualHeight(), nativeImage.ActualWidth(), nativeImage.ActualHeight(), x, y);
+            log.Write(L"native-center\tslot=%d\tbase=%.1f,%.1f\tbutton=%.1fx%.1f\timage=%.1fx%.1f\tshift=%.1f,%.1f\r\n",
+                slot, baseX, baseY, button.ActualWidth(), button.ActualHeight(), image.ActualWidth(), image.ActualHeight(), x, y);
         }
     }
     // The shell clock button that holds the given element.
@@ -594,15 +634,19 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         }
         return button ? button : fallback;
     }
-    // Publishes the shell clock button bounds so the clock window and its input surface cover it.
-    void NativePublish(FrameworkElement const& block, HWND bridge) {
+    // Publishes the shell clock button bounds, relative to its taskbar, on the clock
+    // window that covers it: the main clock window, or the secondary clock window that
+    // sent the frame. The main clock window then lays out both.
+    void NativePublish(int slot, FrameworkElement const& block, HWND bridge) {
+        auto& state = nativeSlots[slot];
+        HWND target = slot ? state.data.target : clock, taskbar = state.taskbar;
         UINT_PTR value = 0;
-        FrameworkElement button = NativeButton(block);
+        FrameworkElement button = block ? NativeButton(block) : nullptr;
         RECT task{}, host{};
         auto root = button ? button.XamlRoot() : nullptr;
-        if (root && button.IsLoaded() && button.Visibility() == Visibility::Visible &&
+        if (target && root && button.IsLoaded() && button.Visibility() == Visibility::Visible &&
             button.ActualWidth() > 0 && button.ActualHeight() > 0 && IsWindow(bridge) &&
-            GetWindowRect(shell, &task) && GetWindowRect(bridge, &host)) {
+            GetWindowRect(taskbar, &task) && GetWindowRect(bridge, &host)) {
             double scale = root.RasterizationScale();
             auto size = root.Size();
             if (std::isfinite(scale) && scale > 0 &&
@@ -619,76 +663,135 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                         static_cast<UINT_PTR>(width) << 32 | static_cast<UINT_PTR>(height) << 48;
             }
         }
-        if (value == nativeRect) return;
-        if (value) SetPropW(clock, WUI_TASKBAR_NATIVE_RECT_PROPERTY, reinterpret_cast<HANDLE>(value));
-        else RemovePropW(clock, WUI_TASKBAR_NATIVE_RECT_PROPERTY);
-        nativeRect = value;
+        // A new clock window starts without bounds; the previous one loses its bounds.
+        if (state.rectTarget != target) {
+            if (state.rect && IsWindow(state.rectTarget)) RemovePropW(state.rectTarget, WUI_TASKBAR_NATIVE_RECT_PROPERTY);
+            state.rectTarget = target; state.rect = 0;
+        }
+        if (!target || value == state.rect) return;
+        if (value) SetPropW(target, WUI_TASKBAR_NATIVE_RECT_PROPERTY, reinterpret_cast<HANDLE>(value));
+        else RemovePropW(target, WUI_TASKBAR_NATIVE_RECT_PROPERTY);
+        state.rect = value;
         PostMessageW(clock, WM_COMMAND, CLOCKM_REQUEST_RECOVERY, CLKR_RELAYOUT_ONLY);
-        log.Write(L"native-rect\tx=%u\ty=%u\tw=%u\th=%u\r\n", static_cast<unsigned>(value & 0xFFFF),
+        log.Write(L"native-rect\tslot=%d\tx=%u\ty=%u\tw=%u\th=%u\r\n", slot, static_cast<unsigned>(value & 0xFFFF),
             static_cast<unsigned>(value >> 16 & 0xFFFF), static_cast<unsigned>(value >> 32 & 0xFFFF),
             static_cast<unsigned>(value >> 48 & 0xFFFF));
     }
-    // Runs on the native clock dispatcher.
-    HRESULT NativeApply(bool clear) {
-        FrameworkElement found[2]{nullptr, nullptr}; HWND bridge;
+    // Runs on the slot's dispatcher: takes the worker's snapshot of the slot's frame.
+    static void NativeTake(NativeSlot& state, NativeSnapshot& snapshot) {
+        if (!snapshot.present) { state.data = NativeSnapshot{}; return; }
+        if (!snapshot.pixels.empty() && snapshot.serial != state.data.serial) state.data = std::move(snapshot);
+        else { state.data.present = true; state.data.target = snapshot.target; }
+    }
+    // Runs on the slot's dispatcher: a destroyed secondary taskbar frees its slot.
+    void NativeForget(int slot, HWND taskbar) {
+        auto& state = nativeSlots[slot];
+        AcquireSRWLockExclusive(&treeLock);
+        if (state.taskbar == taskbar) {
+            for (int i = 0; i < 2; ++i) { state.found[i] = {}; state.handles[i] = 0; }
+            state.taskbar = nullptr; state.dispatcher = nullptr; state.bridge = nullptr;
+        }
+        ReleaseSRWLockExclusive(&treeLock);
+        state.data = NativeSnapshot{}; state.rectTarget = nullptr; state.rect = 0;
+        log.Write(L"native-forget\tslot=%d\ttaskbar=0x%p\r\n", slot, taskbar);
+    }
+    // Runs on the slot's dispatcher.
+    HRESULT NativeApply(int slot, bool clear) {
+        auto& state = nativeSlots[slot];
+        FrameworkElement found[2]{nullptr, nullptr}; HWND bridge, taskbar;
         AcquireSRWLockShared(&treeLock);
-        for (int i = 0; i < 2; ++i) found[i] = nativeFound[i].get();
-        bridge = nativeBridge;
+        for (int i = 0; i < 2; ++i) found[i] = state.found[i].get();
+        bridge = state.bridge; taskbar = state.taskbar;
         ReleaseSRWLockShared(&treeLock);
+        // A secondary clock returns to the shell while TClock sends no frame for it.
+        if (slot && !state.data.present) clear = true;
         for (int i = 0; i < 2; ++i) {
-            if (clear || nativeBlocks[i].element.get() != found[i]) {
-                NativeRestore(nativeBlocks[i]);
-                if (!clear && found[i]) nativeBlocks[i].element = winrt::make_weak(found[i]);
+            if (clear || state.blocks[i].element.get() != found[i]) {
+                NativeRestore(state.blocks[i]);
+                if (!clear && found[i]) state.blocks[i].element = winrt::make_weak(found[i]);
             }
         }
         Controls::Panel panel{nullptr};
         if (!clear && found[0]) {
             if (auto parent = Media::VisualTreeHelper::GetParent(found[0])) panel = parent.try_as<Controls::Panel>();
         }
-        if (clear || !panel || nativePanel.get() != panel) NativeDetach();
-        if (clear) { nativeImage = nullptr; nativeBitmap = nullptr; nativeDrawn = 0; }
-        if (clear || !found[0] || !found[1] || !panel) { NativePublish(nullptr, bridge); return S_OK; }
-        // The shell clock stays as it is until the first frame arrives.
-        if (nativeData.width > 0) {
-            NativeHide(0, found[0]); NativeHide(1, found[1]);
-            NativeDraw(panel);
+        if (clear || !panel || state.panel.get() != panel) NativeDetach(state);
+        if (clear) { state.image = nullptr; state.bitmap = nullptr; state.drawn = 0; }
+        if (clear || !found[0] || !found[1] || !panel) {
+            NativePublish(slot, nullptr, bridge);
+            if (slot && taskbar && !IsWindow(taskbar)) NativeForget(slot, taskbar);
+            return S_OK;
         }
-        NativePublish(found[0], bridge);
+        // The shell clock stays as it is until the first frame arrives. A secondary
+        // clock window covers the shell clock only while TClock's frame is shown there.
+        if (state.data.width > 0) {
+            NativeHide(slot, 0, found[0]); NativeHide(slot, 1, found[1]);
+            NativeDraw(slot, panel);
+        }
+        NativePublish(slot, slot && state.data.width <= 0 ? nullptr : found[0], bridge);
         return S_OK;
     }
-    // Worker thread: one synchronous step on the native clock dispatcher.
+    // Worker thread: one synchronous step on each native clock dispatcher. Slots that
+    // share a dispatcher are applied in one dispatch.
     bool NativeRun(bool clear) {
-        CoreDispatcher dispatcher{nullptr};
-        AcquireSRWLockShared(&treeLock); dispatcher = nativeDispatcher; ReleaseSRWLockShared(&treeLock);
-        if (!dispatcher) return true;
-        auto snapshot = std::make_shared<NativeSnapshot>();
-        if (!clear) *snapshot = wui_read_channel(nativeChannel, nativeHeld);
-        if (!snapshot->pixels.empty()) nativeHeld = snapshot->serial;
-        ResetEvent(nativeDone); nativeResult = E_PENDING;
-        AddRef();
-        try {
-            dispatcher.RunAsync(CoreDispatcherPriority::Normal, [this, clear, snapshot] {
-                HRESULT result = S_OK;
-                try {
-                    if (!clear && !snapshot->pixels.empty() && snapshot->serial != nativeData.serial)
-                        nativeData = std::move(*snapshot);
-                    result = NativeApply(clear);
-                } catch (...) { result = winrt::to_hresult(); }
-                nativeResult = result; SetEvent(nativeDone); Release();
-            });
-        } catch (...) {
-            Release(); log.Write(L"native-dispatch-error\thr=0x%08X\r\n", static_cast<unsigned>(winrt::to_hresult()));
-            return !clear;
+        struct Work { int slot; std::shared_ptr<NativeSnapshot> snapshot; };
+        struct Batch { CoreDispatcher dispatcher{nullptr}; std::vector<Work> work; };
+        std::vector<Batch> batches;
+        HWND taskbars[kNativeFrames]{};
+        std::vector<CoreDispatcher> dispatchers(kNativeFrames, CoreDispatcher{nullptr});
+        AcquireSRWLockShared(&treeLock);
+        for (int i = 0; i < kNativeFrames; ++i) {
+            taskbars[i] = nativeSlots[i].taskbar; dispatchers[i] = nativeSlots[i].dispatcher;
         }
-        if (WaitForSingleObject(nativeDone, 5000) != WAIT_OBJECT_0) {
-            log.Write(L"native-timeout\tclear=%d\r\n", clear ? 1 : 0); return false;
+        ReleaseSRWLockShared(&treeLock);
+        for (int i = 0; i < kNativeFrames; ++i) {
+            if (!dispatchers[i]) continue;
+            auto& state = nativeSlots[i];
+            if (state.heldTaskbar != taskbars[i]) { state.heldTaskbar = taskbars[i]; state.held = 0; }
+            auto snapshot = std::make_shared<NativeSnapshot>();
+            if (!clear) {
+                *snapshot = wui_read_channel(nativeChannel, i ? taskbars[i] : nullptr, state.held);
+                if (!snapshot->present) state.held = 0;
+                else if (!snapshot->pixels.empty()) state.held = snapshot->serial;
+            }
+            Batch* batch = nullptr;
+            for (auto& item : batches) if (item.dispatcher == dispatchers[i]) { batch = &item; break; }
+            if (!batch) { batches.push_back(Batch{dispatchers[i], {}}); batch = &batches.back(); }
+            batch->work.push_back({i, snapshot});
         }
-        HRESULT result = nativeResult.load();
-        if (FAILED(result) && result != nativeLogged) {
-            nativeLogged = result; log.Write(L"native-failed\tclear=%d\thr=0x%08X\r\n", clear ? 1 : 0, static_cast<unsigned>(result));
+        bool restored = true;
+        for (auto& batch : batches) {
+            ResetEvent(nativeDone); nativeResult = E_PENDING;
+            AddRef();
+            try {
+                batch.dispatcher.RunAsync(CoreDispatcherPriority::Normal, [this, clear, work = batch.work] {
+                    HRESULT result = S_OK;
+                    for (auto const& item : work) {
+                        HRESULT step = S_OK;
+                        try {
+                            if (!clear) NativeTake(nativeSlots[item.slot], *item.snapshot);
+                            step = NativeApply(item.slot, clear);
+                        } catch (...) { step = winrt::to_hresult(); }
+                        if (FAILED(step) && SUCCEEDED(result)) result = step;
+                    }
+                    nativeResult = result; SetEvent(nativeDone); Release();
+                });
+            } catch (...) {
+                Release(); log.Write(L"native-dispatch-error\thr=0x%08X\r\n", static_cast<unsigned>(winrt::to_hresult()));
+                if (clear) restored = false;
+                continue;
+            }
+            if (WaitForSingleObject(nativeDone, 5000) != WAIT_OBJECT_0) {
+                log.Write(L"native-timeout\tclear=%d\r\n", clear ? 1 : 0); return false;
+            }
+            HRESULT result = nativeResult.load();
+            if (FAILED(result) && result != nativeLogged) {
+                nativeLogged = result; log.Write(L"native-failed\tclear=%d\thr=0x%08X\r\n", clear ? 1 : 0, static_cast<unsigned>(result));
+            }
+            if (clear && FAILED(result)) restored = false;
         }
         // An apply error leaves the shell clock usable; a failed restoration keeps the shadow alive.
-        return clear ? SUCCEEDED(result) : true;
+        return clear ? restored : true;
     }
 
     Inspectable Inspect(InstanceHandle handle) {
@@ -1050,7 +1153,7 @@ public:
                 parts.push_back(data.substr(begin, end - begin)); begin = end + 1;
             }
             parts.push_back(data.substr(begin));
-            if (parts.size() != 10 || parts[0] != L"3" || (parts[7] != L"0" && parts[7] != L"1") ||
+            if (parts.size() != 10 || parts[0] != L"4" || (parts[7] != L"0" && parts[7] != L"1") ||
                 (parts[8] != L"0" && parts[8] != L"1")) return E_INVALIDARG;
             // The session owns the channel reference added by the coordinator.
             nativeChannel = reinterpret_cast<NativeChannel*>(static_cast<UINT_PTR>(_wcstoui64(parts[9].c_str(), nullptr, 10)));
@@ -1105,8 +1208,8 @@ public:
                     }
                 } else {
                     nodes.erase(element.Handle);
-                    for (int i = 0; i < 2; ++i) if (nativeHandles[i] == element.Handle) {
-                        nativeFound[i] = {}; nativeHandles[i] = 0; nativeDirty = true;
+                    for (auto& state : nativeSlots) for (int i = 0; i < 2; ++i) if (state.handles[i] == element.Handle) {
+                        state.found[i] = {}; state.handles[i] = 0; nativeDirty = true;
                     }
                     if (candidate.handle == element.Handle) {
                         candidate.target = {}; candidate.dispatcher = nullptr;
@@ -1199,7 +1302,7 @@ HRESULT wui_begin_session(HMODULE original, const Request& request, Session& ses
     std::wstring logPath = std::wstring(temp) + stem + L".log";
     NativeChannel* channel = request.native ? wui_get_channel() : nullptr;
     if (request.native && !channel) return E_OUTOFMEMORY;
-    std::wstring data = L"3|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
+    std::wstring data = L"4|" + std::to_wstring(reinterpret_cast<UINT_PTR>(request.shell)) + L"|" +
         std::to_wstring(reinterpret_cast<UINT_PTR>(request.clock)) + L"|" + stopName + L"|" + doneName + L"|" + failName + L"|" + logPath +
         (request.bottomSlot ? L"|1" : L"|0") + (request.native ? L"|1|" : L"|0|") + std::to_wstring(reinterpret_cast<UINT_PTR>(channel));
     session.shadow = LoadLibraryExW(session.path.c_str(), nullptr,
@@ -1320,24 +1423,62 @@ void wui_release_taskbar(void) {
     if (g_wake) SetEvent(g_wake);
     ReleaseSRWLockExclusive(&g_requestLock);
 }
+namespace {
+bool wui_check_frame(const BYTE* pixels, LONG width, LONG height) {
+    return pixels && width > 0 && height > 0 && width <= 8192 && height <= 8192;
+}
+// Under the channel's exclusive lock. Returns whether the frame changed.
+bool wui_write_frame(NativeChannel* channel, NativeFrame& frame, const BYTE* pixels, LONG width, LONG height) {
+    SIZE_T bytes = static_cast<SIZE_T>(width) * height * 4;
+    if (frame.serial && frame.pixels && frame.width == width && frame.height == height &&
+        memcmp(frame.pixels, pixels, bytes) == 0) return false;
+    if (bytes > frame.capacity) {
+        auto next = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (!next) return false;
+        if (frame.pixels) HeapFree(GetProcessHeap(), 0, frame.pixels);
+        frame.pixels = next; frame.capacity = bytes;
+    }
+    memcpy(frame.pixels, pixels, bytes);
+    frame.width = width; frame.height = height; frame.serial = ++channel->serial;
+    return true;
+}
+} // namespace
 void wui_set_native(const BYTE* pixels, LONG width, LONG height) {
     NativeChannel* channel = wui_get_channel();
-    if (!channel || !pixels || width <= 0 || height <= 0 || width > 8192 || height > 8192) return;
-    SIZE_T bytes = static_cast<SIZE_T>(width) * height * 4;
-    bool changed;
+    if (!channel || !wui_check_frame(pixels, width, height)) return;
     AcquireSRWLockExclusive(&channel->lock);
-    changed = !channel->serial || !channel->pixels || channel->width != width || channel->height != height ||
-        memcmp(channel->pixels, pixels, bytes) != 0;
-    if (changed && bytes > channel->capacity) {
-        auto next = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, bytes));
-        if (next) {
-            if (channel->pixels) HeapFree(GetProcessHeap(), 0, channel->pixels);
-            channel->pixels = next; channel->capacity = bytes;
-        } else changed = false;
+    bool changed = wui_write_frame(channel, channel->frames[0], pixels, width, height);
+    ReleaseSRWLockExclusive(&channel->lock);
+    if (changed) SetEvent(channel->wake);
+}
+void wui_set_native_sub(HWND taskbar, HWND target, const BYTE* pixels, LONG width, LONG height) {
+    NativeChannel* channel = wui_get_channel();
+    if (!channel || !taskbar || !target || !wui_check_frame(pixels, width, height)) return;
+    bool changed = false;
+    AcquireSRWLockExclusive(&channel->lock);
+    NativeFrame* frame = nullptr;
+    for (int i = 1; !frame && i < kNativeFrames; ++i) if (channel->frames[i].taskbar == taskbar) frame = &channel->frames[i];
+    for (int i = 1; !frame && i < kNativeFrames; ++i) if (!channel->frames[i].taskbar) frame = &channel->frames[i];
+    if (frame) {
+        // A new owner always publishes its first frame.
+        if (frame->taskbar != taskbar || frame->target != target) {
+            frame->taskbar = taskbar; frame->target = target; frame->serial = 0;
+        }
+        changed = wui_write_frame(channel, *frame, pixels, width, height);
     }
-    if (changed) {
-        memcpy(channel->pixels, pixels, bytes);
-        channel->width = width; channel->height = height; ++channel->serial;
+    ReleaseSRWLockExclusive(&channel->lock);
+    if (changed) SetEvent(channel->wake);
+}
+void wui_clear_native_sub(HWND taskbar) {
+    NativeChannel* channel = taskbar ? wui_get_channel() : nullptr;
+    if (!channel) return;
+    bool changed = false;
+    AcquireSRWLockExclusive(&channel->lock);
+    for (int i = 1; i < kNativeFrames; ++i) {
+        auto& frame = channel->frames[i];
+        if (frame.taskbar != taskbar) continue;
+        if (frame.pixels) HeapFree(GetProcessHeap(), 0, frame.pixels);
+        frame = NativeFrame{}; changed = true;
     }
     ReleaseSRWLockExclusive(&channel->lock);
     if (changed) SetEvent(channel->wake);

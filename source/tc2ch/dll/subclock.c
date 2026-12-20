@@ -1,6 +1,7 @@
 #include "tcdll.h"
 #include "resource.h"
 #include "../common/taskbar_edge.h"
+#include "../winuidll/wui_taskbar.h"
 
 
 
@@ -35,6 +36,7 @@ extern int	widthSubTaskbar[];
 extern int	heightSubTaskbar[];
 
 extern BOOL bEnableTooltip;
+extern BOOL bWin11NativeClockMod;
 
 BOOL bWmPaintRecevied = FALSE;
 BOOL bWmWinPosChangingRecevied = FALSE;
@@ -444,6 +446,25 @@ BOOL GetInkWorkspaceSetting(void)
 	return ret;
 }
 
+// Native clock mode keeps the shell layout of the secondary taskbar. The secondary clock
+// window covers the shell clock button published for it (1x1 until then) without
+// drawing (empty region). Its WinUI surface composes the frame at the sub clock size,
+// hands it to that shell clock, and forwards input to this window.
+static void sub_place_native(int i, const SIZE* frame)
+{
+	RECT rect;
+	HRGN empty;
+
+	SetPropW(hwndClockSubClk[i], WUI_TASKBAR_NATIVE_SIZE_PROPERTY,
+		(HANDLE)(UINT_PTR)((UINT_PTR)(frame->cx & 0xFFFF) | ((UINT_PTR)(frame->cy & 0xFFFF) << 16)));
+	if (!wui_get_native_rect(hwndClockSubClk[i], &rect)) SetRect(&rect, 0, 0, 1, 1);
+	SetWindowPos(hwndClockSubClk[i], HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+		SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW);
+	empty = CreateRectRgn(0, 0, 0, 0);
+	if (empty && !SetWindowRgn(hwndClockSubClk[i], empty, TRUE)) DeleteObject(empty);
+	bSuppressUpdateSubClk[i] = FALSE;
+}
+
 void SetSpecificSubClock(int i)
 {
 	if (b_DebugLog) writeDebugLog_Win10("[subclock.c] SetSpecificSubClock called. ", 999);
@@ -461,6 +482,11 @@ void SetSpecificSubClock(int i)
 
 	//ツールチップ連携開始(width, heightが必要なのでここで実行する)
 	TooltipAddSubClock(i);
+
+	if (bWin11Sub && bWin11NativeClockMod) {
+		sub_place_native(i, &frame);
+		return;
+	}
 
 	tempIsVert = IsVertTaskbar(hwndTaskBarSubClk[i]);
 

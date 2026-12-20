@@ -891,9 +891,6 @@ static void wui_schedule_tip(void)
 		wui_hide_tip();
 }
 
-static LRESULT CALLBACK wui_notify_tip(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-	UINT_PTR id, DWORD_PTR);
-
 static BOOL wui_make_tip(void)
 {
 	INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_WIN95_CLASSES };
@@ -906,11 +903,6 @@ static BOOL wui_make_tip(void)
 		TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE,
 		0, 0, 0, 0, g_wuiTarget, NULL, g_wuiInst, NULL);
 	if (!g_wuiTooltip) return FALSE;
-	if (!SetWindowSubclass(g_wuiTarget, wui_notify_tip, 1, 0)) {
-		DestroyWindow(g_wuiTooltip);
-		g_wuiTooltip = NULL;
-		return FALSE;
-	}
 	ZeroMemory(&ti, sizeof(ti));
 	ti.cbSize = sizeof(ti);
 	ti.uFlags = TTF_TRACK;
@@ -979,21 +971,14 @@ static void wui_fit_tip(void)
 	SetWindowRgn(g_wuiTooltip, NULL, TRUE);
 }
 
-// Commit placement in TTN_SHOW, before Comctl32 makes the popup visible.
-static LRESULT CALLBACK wui_notify_tip(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-	UINT_PTR id, DWORD_PTR)
+// Commits placement in TTN_SHOW, before Comctl32 makes the popup visible. The clock window
+// calls this from its own procedure: no procedure of this module is installed on a window
+// of the clock module, which can free this module while handling a message.
+extern "C" BOOL WINAPI WuiFitTooltip(HWND tooltip)
 {
-	if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, wui_notify_tip, id);
-	if (msg == WM_NOTIFY && lParam) {
-		const NMHDR* notify = (const NMHDR*)lParam;
-		if (notify->hwndFrom == g_wuiTooltip && notify->code == TTN_SHOW) {
-			// Keep the owner's existing text/style notification handling.
-			DefSubclassProc(hwnd, msg, wParam, lParam);
-			wui_fit_tip();
-			return TRUE;
-		}
-	}
-	return DefSubclassProc(hwnd, msg, wParam, lParam);
+	if (!tooltip || tooltip != g_wuiTooltip) return FALSE;
+	wui_fit_tip();
+	return TRUE;
 }
 
 static void wui_activate_tip(void)
@@ -1227,7 +1212,6 @@ extern "C" void WINAPI WuiDestroyHost(void)
 	wui_clear_layer();
 	wui_reset_text();
 	wui_hide_tip();
-	if (g_wuiTarget) RemoveWindowSubclass(g_wuiTarget, wui_notify_tip, 1);
 	if (g_wuiTooltip && IsWindow(g_wuiTooltip)) {
 		DestroyWindow(g_wuiTooltip);
 	}

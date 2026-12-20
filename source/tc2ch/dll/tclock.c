@@ -493,6 +493,7 @@ static BOOL(WINAPI* g_wuiRefreshHost)(void) = NULL;
 static BOOL(WINAPI* g_wuiSetTooltip)(const WCHAR*, BOOL, HFONT, COLORREF, UINT, UINT, UINT) = NULL;
 static BOOL(WINAPI* g_wuiRefreshTooltip)(const WUI_TOOLTIP_STATE*) = NULL;
 static BOOL(WINAPI* g_wuiIsTooltip)(HWND) = NULL;
+static BOOL(WINAPI* g_wuiFitTooltip)(HWND) = NULL;
 static BOOL g_wuiDllLive = FALSE;
 static BOOL(WINAPI* g_wuiApplySecondary)(HWND, const TC_DISPLAY_BACKEND_RENDER_STATE*, const RECT*) = NULL;
 static void(WINAPI* g_wuiDestroySecondary)(HWND) = NULL;
@@ -1765,7 +1766,8 @@ static BOOL wui_load_dll(void)
 	g_wuiSetTooltip = (BOOL(WINAPI*)(const WCHAR*, BOOL, HFONT, COLORREF, UINT, UINT, UINT))GetProcAddress(g_wuiDll, "WuiSetTooltip");
 	g_wuiRefreshTooltip = (BOOL(WINAPI*)(const WUI_TOOLTIP_STATE*))GetProcAddress(g_wuiDll, "WuiRefreshTooltip");
 	g_wuiIsTooltip = (BOOL(WINAPI*)(HWND))GetProcAddress(g_wuiDll, "WuiIsTooltip");
-	if (!g_wuiCreateHost || !g_wuiDestroyHost || !g_wuiUpdateState || !g_wuiRefreshHost || !g_wuiSetTooltip || !g_wuiRefreshTooltip || !g_wuiIsTooltip) {
+	g_wuiFitTooltip = (BOOL(WINAPI*)(HWND))GetProcAddress(g_wuiDll, "WuiFitTooltip");
+	if (!g_wuiCreateHost || !g_wuiDestroyHost || !g_wuiUpdateState || !g_wuiRefreshHost || !g_wuiSetTooltip || !g_wuiRefreshTooltip || !g_wuiIsTooltip || !g_wuiFitTooltip) {
 		wui_unload_dll();
 		return FALSE;
 	}
@@ -1921,6 +1923,7 @@ static void wui_unload_dll(void)
 	g_wuiSetTooltip = NULL;
 	g_wuiRefreshTooltip = NULL;
 	g_wuiIsTooltip = NULL;
+	g_wuiFitTooltip = NULL;
 	if (g_wuiDll) {
 		FreeLibrary(g_wuiDll);
 		g_wuiDll = NULL;
@@ -1949,6 +1952,12 @@ BOOL WuiIsTip(HWND hwnd)
 {
 	if (!g_wuiIsTooltip) return FALSE;
 	return g_wuiIsTooltip(hwnd);
+}
+
+static BOOL wui_fit_tooltip(HWND hwnd)
+{
+	if (!g_wuiFitTooltip) return FALSE;
+	return g_wuiFitTooltip(hwnd);
 }
 
 
@@ -2955,6 +2964,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 		case WM_NOTIFY: //ツールチップのテキスト表示
 		{
 			LRESULT lres;
+			/* The WinUI tooltip is placed after the clock's own TTN_SHOW handling, before it shows. */
+			if (((LPNMHDR)lParam)->code == TTN_SHOW && WuiIsTip(((LPNMHDR)lParam)->hwndFrom)) {
+				TooltipOnNotify(&lres, lParam);
+				wui_fit_tooltip(((LPNMHDR)lParam)->hwndFrom);
+				return TRUE;
+			}
 			if (TooltipOnNotify(&lres, lParam)) return lres;
 			break;
 		}

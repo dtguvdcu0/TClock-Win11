@@ -105,6 +105,8 @@ WUI_API BOOL WINAPI WuiSetTooltip(const WCHAR* text, BOOL visible, HFONT font, C
 WUI_API BOOL WINAPI WuiRefreshTooltipText(const WCHAR* text);
 WUI_API BOOL WINAPI WuiRefreshTooltip(const WUI_TOOLTIP_STATE* state);
 WUI_API BOOL WINAPI WuiIsTooltip(HWND hwnd);
+// Called by the tooltip owner in its TTN_SHOW handling, after its own handling.
+WUI_API BOOL WINAPI WuiFitTooltip(HWND tooltip);
 
 #ifdef __cplusplus
 }

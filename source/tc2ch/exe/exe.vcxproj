@@ -420,7 +420,7 @@
     <ClCompile Include="exemain.c" />
     <ClCompile Include="ext_host.cpp" />
     <ClCompile Include="update_notice.cpp">
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="filelist.c" />

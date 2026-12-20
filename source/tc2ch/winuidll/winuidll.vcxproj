@@ -59,7 +59,7 @@
     <ClCompile Include="winuidll.cpp" />
     <ClCompile Include="wui_text.cpp" />
     <ClCompile Include="wui_taskbar.cpp">
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

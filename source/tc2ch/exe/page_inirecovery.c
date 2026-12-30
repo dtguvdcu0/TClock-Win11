@@ -752,6 +752,7 @@ static BOOL inir_status_audit(const char* key, const char** bucket, const char**
 
 	if (_stricmp(key, "SafeMode") == 0
 		|| _stricmp(key, "CountAutoRestart") == 0
+		|| _stricmp(key, "CountGhostRestart") == 0
 		|| _stricmp(key, "LastExitUser") == 0) {
 		if (bucket) *bucket = "explicit-state";
 		if (confidence) *confidence = "inherited";

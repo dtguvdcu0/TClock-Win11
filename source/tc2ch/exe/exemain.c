@@ -15,9 +15,14 @@
 #include "../common/text_codec.h"
 #include "../common/ini_io_utf8.h"
 #include "../common/ext_detach.h"
+#include "../winuidll/wui_taskbar.h"
 
 #define AUTORESTART_WAIT_WIN11	5000	//Win11でのb_AutoRestart時のウェイト(ms)
 #define EX_CRASHLOOP_LIMIT 3
+#define EX_GHOST_CHECKS 3			/* consecutive failed health checks before TClock restarts itself */
+#define EX_GHOST_LIMIT 3			/* self restarts in a row without a stable period */
+#define EX_STABLE_CHECKS 30			/* healthy checks that clear the self restart count */
+#define EX_SHELL_WAIT 120			/* seconds to wait for the taskbar at startup */
 #define EX_CRASHLOOP_WINDOW_MS 60000UL
 
 // Globals
@@ -34,7 +39,6 @@ char      g_langdllname[MAX_PATH];  // language dll name
 
 char      g_inifile[MAX_PATH];		//フルパスつき*.iniファイル名
 
-BOOL	b_DisplayChanged = FALSE;
 
 
 
@@ -130,6 +134,16 @@ static void TerminateExtensionsOnExplicitExitIfNeeded(void);
 static void zchk_log(const char* state, BOOL shellAlive, BOOL trayAlive, DWORD flags, DWORD nowTick);
 
 static UINT s_uTaskbarRestart = 0;
+static HWND s_hookedTaskbar = NULL;		/* taskbar the DLL was hooked into */
+static int s_shellWaits = 0;
+static BOOL s_restartLaunched = FALSE;
+static int s_ghostChecks = 0;
+static int s_stableChecks = 0;
+static BOOL s_nativeSeen = FALSE;
+static BOOL ex_shell_ready(void);
+static void ex_launch_restart(void);
+static LRESULT ex_ask_clock(WPARAM command, LPARAM value, BOOL* timedOut);
+static void ex_check_ghost(BOOL alive, BOOL timedOut);
 static BOOL bcontractTimer = FALSE;
 //static int nCountFindingClock = -1;
 
@@ -706,6 +720,108 @@ static BOOL WaitExplorerReady(DWORD timeoutMs)
     } while (GetTickCount() < deadline);
 
     return FALSE;
+}
+
+static BOOL ex_shell_ready(void)
+{
+	HWND shell = FindWindowW(L"Shell_TrayWnd", NULL);
+	return shell && FindWindowExW(shell, NULL, L"TrayNotifyWnd", NULL);
+}
+
+/* Several recovery events can arrive together; only the first one starts the new process. */
+static void ex_launch_restart(void)
+{
+	char fname[MAX_PATH];
+
+	if (s_restartLaunched) return;
+	s_restartLaunched = TRUE;
+	b_SkipHideClockRestore = TRUE;
+	strcpy(fname, g_mydir);
+	add_title(fname, "TClock-Win11.exe");
+	ShellExecuteUtf8Strict(NULL, "open", fname, "/restart", NULL, SW_HIDE);
+}
+
+/* Bounded send: a hung Explorer must not block the EXE. */
+static LRESULT ex_ask_clock(WPARAM command, LPARAM value, BOOL* timedOut)
+{
+	DWORD_PTR answer = 0;
+
+	if (timedOut) *timedOut = FALSE;
+	if (!g_hwndClock || !IsWindow(g_hwndClock)) return 0;
+	if (!SendMessageTimeoutW(g_hwndClock, WM_COMMAND, command, value, SMTO_ABORTIFHUNG, 3000, &answer)) {
+		if (timedOut) *timedOut = IsWindow(g_hwndClock);
+		return 0;
+	}
+	return (LRESULT)answer;
+}
+
+/* Restart TClock when the taskbar is there but the clock stays missing, without relying on TaskbarCreated. */
+static void ex_check_ghost(BOOL alive, BOOL timedOut)
+{
+	char text[160];
+	int count;
+	HWND found;
+	DWORD_PTR answer = 0;
+	BOOL nativeMissing = FALSE;
+
+	if (s_restartLaunched || bDestroy) return;
+	if (!alive && !timedOut) {
+		/* Restarting over a live clock would unload the DLL under it; take the clock back instead. */
+		found = FindWindowExW(FindWindowW(L"Shell_TrayWnd", NULL), NULL, L"TClockMain", NULL);
+		if (found && SendMessageTimeoutW(found, WM_COMMAND, CLOCKM_ZOMBIECHECK_CALL, 0, SMTO_ABORTIFHUNG, 3000, &answer)
+			&& answer == 255) {
+			WriteNormalLog("[Info] Reconnected to the running clock.");
+			SendMessage(g_hwndMain, WM_USER, 0, (LPARAM)found);
+			s_ghostChecks = 0;
+			return;
+		}
+	}
+	if (alive && GetPropW(g_hwndClock, WUI_TASKBAR_NATIVE_PROPERTY)) {
+		if (GetPropW(g_hwndClock, WUI_TASKBAR_NATIVE_RECT_PROPERTY)) s_nativeSeen = TRUE;
+		/* Only a clock that never reached the Windows clock counts; later gaps can be layout changes. */
+		nativeMissing = !s_nativeSeen;
+	}
+	if (alive && !nativeMissing) {
+		s_ghostChecks = 0;
+		if (s_stableChecks < EX_STABLE_CHECKS && ++s_stableChecks == EX_STABLE_CHECKS
+			&& GetMyRegLong("Status_DoNotEdit", "CountGhostRestart", 0) != 0)
+			SetMyRegLong("Status_DoNotEdit", "CountGhostRestart", 0);
+		return;
+	}
+	s_stableChecks = 0;
+	/* A restart helps neither a hung Explorer nor a missing taskbar. */
+	if (timedOut || !ex_shell_ready()) {
+		s_ghostChecks = 0;
+		return;
+	}
+	if (s_ghostChecks > EX_GHOST_CHECKS || ++s_ghostChecks != EX_GHOST_CHECKS) return;
+	s_ghostChecks++;	/* decide once per process */
+
+	count = (int)GetMyRegLong("Status_DoNotEdit", "CountGhostRestart", 0);
+	wsprintf(text, "[Warning] The clock is missing (%s). Self restart count %d.",
+		nativeMissing ? "not placed in the Windows clock" : g_hwndClock ? "window gone" : "never created", count);
+	WriteNormalLog(text);
+	if (!b_AutoRestart) {
+		WriteNormalLog("[Warning] AutoRestart is off. Quit TClock.");
+		b_SkipHideClockRestore = TRUE;
+		if (!alive) g_hwndClock = NULL;
+		PostMessage(g_hwndMain, WM_CLOSE, 0, 0);
+		return;
+	}
+	if (count >= EX_GHOST_LIMIT) {
+		WriteNormalLog("[Warning] Self restart limit reached. Start TClock again by hand.");
+		return;
+	}
+	SetMyRegLong("Status_DoNotEdit", "CountGhostRestart", count + 1);
+	if (alive) {
+		/* The DLL still works: let it tear down before the restart, as the menu does. */
+		b_SkipHideClockRestore = TRUE;
+		PostMessage(g_hwndClock, WM_COMMAND, IDC_RESTART, 0);
+		return;
+	}
+	ex_launch_restart();
+	g_hwndClock = NULL;
+	PostMessage(g_hwndMain, WM_CLOSE, 0, 0);
 }
 
 static void RestartExplorerForHideClock(void)
@@ -1300,6 +1416,8 @@ static UINT WINAPI TclockExeMain(void)
 
 	//起動時に前回終了時の連続リスタート回数を取得する
 	countRestart = ex_mark_crashloop();
+	if (!HasCommandLineOption(L"restart") && GetMyRegLong("Status_DoNotEdit", "CountGhostRestart", 0) != 0)
+		SetMyRegLong("Status_DoNotEdit", "CountGhostRestart", 0);
 	if (countRestart >= EX_CRASHLOOP_LIMIT) {
 		if (b_DebugLog) WriteDebug_New2("[exemain.c][TclockExeMain] Crash-loop threshold reached. SafeMode will be used.");
 		if (b_NormalLog) WriteNormalLog("Crash-loop threshold reached. Start next runtime in SafeMode.");
@@ -1575,6 +1693,14 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 				if (b_DebugLog) WriteDebug_New2("[exemain.c][WndProc] WM_TIMER(IDTIMER_START) received");
 				if(bcontractTimer) KillTimer(hwnd, wParam);		//タイマー停止
 				bcontractTimer = FALSE;							//起動タイマー動作中フラグFALSE
+				/* Explorer may still be starting; hooking without a taskbar ends TClock with an error. */
+				if (!ex_shell_ready() && s_shellWaits < EX_SHELL_WAIT) {
+					if (s_shellWaits++ == 0) WriteNormalLog("[Info] No taskbar yet. Waiting for Explorer.");
+					bcontractTimer = TRUE;
+					SetTimer(hwnd, IDTIMER_START, 1000, NULL);
+					return 0;
+				}
+				s_hookedTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
 				HookStart(hwnd);				// install a hook	dllmain.cの中にある。重要。タスクトレイのメッセージをフック。コア機能の起動
 				EnsureTCalendarConfigDefaults();	// seed TCalendar config keys for existing INI
 				tc_card_seed();
@@ -1827,7 +1953,6 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 		case WM_DISPLAYCHANGE:	//added by TTTT
 			if (b_DebugLog) WriteDebug_New2("[exemain.c][WndProc] WM_DISPLAYCHANGE received");
 			PostMessage(g_hwndClock, WM_COMMAND, (WPARAM)CLOCKM_DISPLAYSTATUS_CHECK, 0);
-			b_DisplayChanged = TRUE;
 			break;
 	}
 
@@ -1847,15 +1972,15 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
             return 0;
         }
 
-		if (b_NormalLog)
-		{
-			WriteNormalLog("[Warning] Windows Taskbar restarted. (notified from OS)");
-		}
+		if (bcontractTimer) return 0;	/* Not hooked yet: the start timer picks up the new taskbar. */
 
-		if (b_DisplayChanged)
+		WriteNormalLog("[Warning] Windows Taskbar restarted. (notified from OS)");
+
+		/* A DPI change sends the same message although the taskbar and the clock are still there. */
+		if (s_hookedTaskbar && FindWindowW(L"Shell_TrayWnd", NULL) == s_hookedTaskbar
+			&& ex_ask_clock(CLOCKM_ZOMBIECHECK_CALL, 0, NULL) == 255)
 		{
-			if (b_DebugLog) WriteDebug_New2("[exemain.c][WndProc] No action is taken because b_DisplayChanged = TRUE.");
-			b_DisplayChanged = FALSE;
+			WriteNormalLog("[Info] The taskbar is unchanged and the clock is alive. No restart.");
 		}
 		else if (b_AutoRestart)
 		{
@@ -1865,13 +1990,9 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 			}
 
 			if (b_DebugLog) WriteDebug_New2("[exemain.c][WndProc] Windows Taskbar restarted. b_AutoRestart = TRUE, Restart TClock-Win10.");
-			if (b_NormalLog) WriteNormalLog("b_AutoRestart = TRUE, Restart TClock-Win10");
+			WriteNormalLog("b_AutoRestart = TRUE, Restart TClock-Win10");
 
-			char fname[MAX_PATH];
-			strcpy(fname, g_mydir);
-			add_title(fname, "TClock-Win11.exe");
-            b_SkipHideClockRestore = TRUE;
-			ShellExecuteUtf8Strict(NULL, "open", fname, "/restart", NULL, SW_HIDE);
+			ex_launch_restart();
 			/* Avoid double-restart: this path already spawned a new process. */
 			g_hwndClock = NULL;
 			PostMessage(hwnd, WM_CLOSE, 0, 0);
@@ -1992,13 +2113,7 @@ void TerminateTClockFromDLL(HWND hwnd, BOOL restartRequested)
 	if (b_DebugLog && safeModePending) {
 		WriteDebug_New2("[exemain.c] SafeMode pending detected. LastExitUser will stay cleared.");
 	}
-	if (restartRequested) {
-		char fname[MAX_PATH];
-		strcpy(fname, g_mydir);
-		add_title(fname, "TClock-Win11.exe");
-		b_SkipHideClockRestore = TRUE;
-		ShellExecuteUtf8Strict(NULL, "open", fname, "/restart", NULL, SW_HIDE);
-	}
+	if (restartRequested) ex_launch_restart();
 	PostQuitMessage(0);
 	g_hwndMain = NULL;
 
@@ -2070,13 +2185,17 @@ void OnTimerZombieCheck2(HWND hwnd)
 			zchk_log("clock-missing", FALSE, FALSE, 0, nowTick);
 			g_lastGhostState = ghostState;
 		}
+		ex_check_ghost(FALSE, FALSE);
 		return;
 	}
 
 	if (g_hwndClock)
 	{
 		int ret = 0;
-		ret = (int)SendMessage(g_hwndClock, WM_COMMAND, (WPARAM)CLOCKM_ZOMBIECHECK_CALL, 0);
+		BOOL timedOut = FALSE;
+		ret = (int)ex_ask_clock(CLOCKM_ZOMBIECHECK_CALL, 0, &timedOut);
+		ex_check_ghost(ret == 255, timedOut);
+		if (!g_hwndClock) return;	/* self restart started */
 		if (ret == 255)
 		{
 			g_tickZombieHealthyLast = nowTick;
@@ -2105,7 +2224,7 @@ void OnTimerZombieCheck2(HWND hwnd)
 				g_tickShellMissingLast = nowTick;
 			}
 			if (g_hwndClock) {
-				healthFlags = (DWORD)SendMessage(g_hwndClock, WM_COMMAND, (WPARAM)CLOCKM_QUERY_HEALTH, 0);
+				healthFlags = (DWORD)ex_ask_clock(CLOCKM_QUERY_HEALTH, 0, NULL);
 			}
 			relayoutWanted = (g_Win11ZombieMissCount >= 2)
 				&& shellAlive
@@ -2121,7 +2240,7 @@ void OnTimerZombieCheck2(HWND hwnd)
 				//if (b_DebugLog) WriteDebug_New2("[exemain.c][OnTimerZombieCheck2](Win11) No responce from DLL. Explorer.exe may be restarted. Continue operation to wait notification from OS.");
 				//if (b_NormalLog) WriteNormalLog("(Win11) No responce from DLL. Explorer.exe may be restarted. Continue operation to wait notification from OS.");
 				if (relayoutWanted && relayoutAge >= 10000) {
-					LRESULT recoverRet = SendMessage(g_hwndClock, WM_COMMAND, (WPARAM)CLOCKM_REQUEST_RECOVERY, (LPARAM)CLKR_RELAYOUT_ONLY);
+					LRESULT recoverRet = ex_ask_clock(CLOCKM_REQUEST_RECOVERY, CLKR_RELAYOUT_ONLY, NULL);
 					g_tickRelayoutRequestLast = nowTick;
 					if (b_DebugLog) {
 						char tempString[256];

@@ -1277,6 +1277,10 @@ struct Session {
         if (!path.empty()) DeleteFileW(path.c_str());
     }
 };
+// The taskbar has no diagnostics endpoint yet, which happens while Explorer is still starting.
+constexpr HRESULT kEndpointMissing = static_cast<HRESULT>(0x80070490);
+constexpr int kEndpointTries = 30;
+constexpr DWORD kEndpointWait = 2000;
 using Configure = HRESULT(WINAPI*)(LPCWSTR);
 using Initializer = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
 HRESULT wui_begin_session(HMODULE original, const Request& request, Session& session) {
@@ -1331,6 +1335,11 @@ HRESULT wui_begin_session(HMODULE original, const Request& request, Session& ses
         result = initialize(L"VisualDiagConnection1", GetCurrentProcessId(), runtimePath.c_str(),
             session.path.c_str(), kTaskbar, data.c_str());
         session.control.Write(L"initialize-end\thr=0x%08X\r\n", static_cast<unsigned>(result));
+        if (result == kEndpointMissing) {
+            // Nothing was activated: the copy and its channel reference can go.
+            session.activationStarted = false;
+            wui_release_channel(channel);
+        }
     }
     FreeLibrary(runtime);
     OutputDebugStringW((L"[TClock taskbar] diagnostics log: " + logPath + L"\r\n").c_str());
@@ -1339,6 +1348,8 @@ HRESULT wui_begin_session(HMODULE original, const Request& request, Session& ses
 DWORD WINAPI wui_run_coordinator(void* parameter) {
     HMODULE module = static_cast<HMODULE>(parameter);
     HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    unsigned long long triedEpoch = 0;
+    int tries = 0;
     for (;;) {
         Request request;
         AcquireSRWLockExclusive(&g_requestLock);
@@ -1352,6 +1363,12 @@ DWORD WINAPI wui_run_coordinator(void* parameter) {
         Session session; HRESULT result = E_FAIL;
         try { result = wui_begin_session(module, request, session); }
         catch (...) { result = winrt::to_hresult(); }
+        if (request.epoch != triedEpoch) { triedEpoch = request.epoch; tries = 0; }
+        if (result == kEndpointMissing && ++tries < kEndpointTries) {
+            // A new request or the release wakes the wait early.
+            WaitForSingleObject(g_wake, kEndpointWait);
+            continue;
+        }
         bool cleanup = false;
         if (SUCCEEDED(result)) {
             ULONGLONG stopAt = 0, startedAt = GetTickCount64();

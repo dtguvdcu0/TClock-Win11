@@ -1972,6 +1972,17 @@ BOOL w11_is_clock_hidden(void)
 	return IsHideClockPolicyEnabled();
 }
 
+// Windows setting "Show time and date in the system tray". A missing value means shown.
+// Independent of the HideClock policy: the shell clock exists only while both allow it.
+BOOL w11_is_clock_enabled(void)
+{
+	DWORD value = 1, size = sizeof(value);
+
+	if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+		L"ShowSystrayDateTimeValueName", RRF_RT_REG_DWORD, NULL, &value, &size) != ERROR_SUCCESS) return TRUE;
+	return value != 0;
+}
+
 BOOL SetModifiedWidthWin11Tray(void) //戻り値はアイコンの有無が変化したかどうか：変化したらTRUE
 {
 	BOOL bPrev;

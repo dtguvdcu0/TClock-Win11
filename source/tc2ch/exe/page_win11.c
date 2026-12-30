@@ -834,11 +834,26 @@ static void w11_handle_scroll(HWND hDlg, int action)
 	w11_scroll_to(hDlg, target);
 }
 
+/* The shell clock is shown only while the HideClock policy is off and the Windows setting
+   "Show time and date in the system tray" is on (a missing value means on). */
+static BOOL w11_is_hidden(void)
+{
+	return ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0) != 0 ||
+		ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "ShowSystrayDateTimeValueName", 1) == 0;
+}
+
+/* Called right after the elevated action was accepted, before Explorer starts again. */
+static void w11_enable_clock(void)
+{
+	if (ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "ShowSystrayDateTimeValueName", 1) == 0)
+		WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "ShowSystrayDateTimeValueName", 1);
+}
+
 /* Only the buttons that change the current state are enabled. The native clock
    mod is active only while the shell clock is shown. */
 static void w11_show_native(HWND hDlg)
 {
-	BOOL hidden = ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0) != 0;
+	BOOL hidden = w11_is_hidden();
 	BOOL active = GetMyRegLong("Win11", "NativeClockMod", 0) == 1 && !hidden;
 	EnableDlgItem(hDlg, IDC_WIN11_HIDE_NATIVE_CLOCK, b_exe_Win11Main && !hidden);
 	EnableDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK, b_exe_Win11Main && hidden);
@@ -873,17 +888,23 @@ INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 			if (LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_ON || LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_OFF) {
 				BOOL on = LOWORD(wParam) == IDC_WIN11_NATIVE_MOD_ON;
 				LONG previous = GetMyRegLong("Win11", "NativeClockMod", 0);
+				DWORD previousHide = ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0);
 				/* On shows the shell clock to carry TClock's clock; Off hides it again. Both restart Explorer. */
 				if (!SetMyRegLong("Win11", "NativeClockMod", on ? 1 : 0)) return TRUE;
 				WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", on ? 0 : 1);
 				CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, on ? BST_UNCHECKED : BST_CHECKED);
 				if (!ApplyHideClockActionElevated(hDlg, on ? 0 : 1)) {
 					SetMyRegLong("Win11", "NativeClockMod", previous);
+					WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", previousHide);
+					CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, previousHide ? BST_CHECKED : BST_UNCHECKED);
 					MyMessageBoxW(hDlg,
 						L"Failed to run elevated action.\nPlease approve UAC prompt and try again.",
 						L"TClock-Win11", MB_OK, MB_ICONEXCLAMATION);
 				}
-				else w11_show_native(hDlg);
+				else {
+					if (on) w11_enable_clock();
+					w11_show_native(hDlg);
+				}
 				return TRUE;
 			}
 			if (LOWORD(wParam) == IDC_AB_OPEN || LOWORD(wParam) == IDC_AB_HORIZONTAL) {
@@ -902,16 +923,22 @@ INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lP
 				DWORD hideClock = (LOWORD(wParam) == IDC_WIN11_HIDE_NATIVE_CLOCK) ? 1 : 0;
 				/* Explicit native clock visibility leaves the native clock mod. */
 				LONG previousMod = GetMyRegLong("Win11", "NativeClockMod", 0);
+				DWORD previousHide = ReadPolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", 0);
 				SetMyRegLong("Win11", "NativeClockMod", 0);
 				WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", hideClock);
 				CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, hideClock ? BST_CHECKED : BST_UNCHECKED);
 				if (!ApplyHideClockActionElevated(hDlg, hideClock)) {
 					SetMyRegLong("Win11", "NativeClockMod", previousMod);
+					WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "HideClock", previousHide);
+					CheckDlgButton(hDlg, IDC_ETC_ADJUST_WIN11_SMALLTASKBAR, previousHide ? BST_CHECKED : BST_UNCHECKED);
 					MyMessageBoxW(hDlg,
 						L"Failed to run elevated action.\nPlease approve UAC prompt and try again.",
 						L"TClock-Win11", MB_OK, MB_ICONEXCLAMATION);
 				}
-				else w11_show_native(hDlg);
+				else {
+					if (!hideClock) w11_enable_clock();
+					w11_show_native(hDlg);
+				}
 				return TRUE;
 			}
 			if (LOWORD(wParam) == IDC_WIN11_SAVE_AUTOBACK_SNAPSHOT) {

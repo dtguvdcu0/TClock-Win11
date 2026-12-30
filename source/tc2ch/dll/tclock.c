@@ -1000,6 +1000,12 @@ BOOL bAdjustTrayWin11SmallTaskbar = TRUE;
 // [Win11] NativeClockMod=1 while the HideClock policy is off: the shell clock shows TClock's clock.
 BOOL bWin11NativeClockMod = FALSE;
 BOOL w11_is_clock_hidden(void);
+BOOL w11_is_clock_enabled(void);
+/* NativeClockMod=1 in the INI, whether or not the shell clock can carry it now. */
+static BOOL g_nativeModWanted = FALSE;
+/* The Windows clock setting this clock started with: -1 until read. A change restarts TClock. */
+static int g_nativeClockEnabled = -1;
+static int g_nativeChangeTicks = 0;
 
 //通知領域用オブジェクト
 HBRUSH hBrushWin11Notify;
@@ -1470,6 +1476,8 @@ void InitClock()
 
 	if(hwndClockMain != NULL) return;
 	g_clkEnding = FALSE;
+	g_nativeClockEnabled = -1;
+	g_nativeChangeTicks = 0;
 
 	HookEnd();	//Ver 4.0.5.3試行。Initclock起動してからは不要なのでフック外す。不具合出るならこの行を削除する。
 
@@ -2204,7 +2212,10 @@ static void wui_refresh(BOOL drawing)
 
 	if (!g_wuiIniValid) {
 		g_wuiSideBottom = GetMyRegLong("Win11", "SideClockBottom", 0) == 1;
-		bWin11NativeClockMod = bWin11Main && GetMyRegLong("Win11", "NativeClockMod", 0) == 1 && !w11_is_clock_hidden();
+		g_nativeModWanted = bWin11Main && GetMyRegLong("Win11", "NativeClockMod", 0) == 1;
+		if (g_nativeClockEnabled < 0) g_nativeClockEnabled = w11_is_clock_enabled() ? 1 : 0;
+		/* Without the shell clock TClock keeps its own clock area. */
+		bWin11NativeClockMod = g_nativeModWanted && g_nativeClockEnabled && !w11_is_clock_hidden();
 		/* WinUI is the display backend; GDI only when ForceGdiDisplay=1 is added to the INI by hand. */
 		g_wuiIniForceGdi = GetMyRegLong("Win11", "ForceGdiDisplay", 0) == 1;
 		/* The former settings-page choice is no longer read; its stale value is removed once. */
@@ -4940,12 +4951,28 @@ static BOOL clk_update_network(SYSTEMTIME* time, int beat100)
 	return TRUE;
 }
 
+/* The two clock areas use different taskbar layouts, so a change of the Windows clock
+   setting goes through the normal TClock restart once it has lasted three ticks. */
+static void wui_watch_clock(void)
+{
+	if (!g_nativeModWanted || g_nativeClockEnabled < 0 ||
+		(w11_is_clock_enabled() ? 1 : 0) == g_nativeClockEnabled) {
+		g_nativeChangeTicks = 0;
+		return;
+	}
+	if (++g_nativeChangeTicks != 3) return;
+	WriteNormalLog_DLL("[Info] The Windows clock setting changed. Restarting TClock to switch the clock area.");
+	PostMessageW(hwndClockMain, WM_COMMAND, IDC_RESTART, 0);
+}
+
 void OnTimer_Win10(void)
 {
 	BOOL bRedraw;
 	SYSTEMTIME t;
 	int beat100 = 0;
 	//HDC hdc;
+
+	wui_watch_clock();
 
 
 	//if (bWin11Main && (Win11Type == 2)) {

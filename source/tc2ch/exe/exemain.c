@@ -126,6 +126,7 @@ static void GetTCapturePathConfig(char* outPath, int outPathLen);
 static WCHAR s_captureIni[MAX_PATH];
 static unsigned s_captureSyncTicks;
 static void LaunchTCaptureAgentIfEnabled(void);
+static void LaunchTCardAgentIfEnabled(void);
 static LONG GetTCalendarAlertEnableConfig(void);
 static void GetTCalendarPathConfig(char* outPath, int outPathLen);
 static void LaunchTCalendarAlertIfEnabled(void);
@@ -1064,6 +1065,26 @@ static void LaunchTCaptureAgentIfEnabled(void)
     }
 }
 
+static void LaunchTCardAgentIfEnabled(void)
+{
+    PLUGIN_RECORD records[PREG_KNOWN];
+    WCHAR exePath[MAX_PATH], directory[MAX_PATH];
+    HINSTANCE launched;
+
+    /* TCard is the first known companion tool. */
+    if (preg_load(records, PREG_KNOWN) < 1 || records[0].known != 0 || !records[0].enabled) return;
+    if (!preg_resolve(records[0].path, exePath) || !PathFileExistsW(exePath) ||
+        !tc_utf8_to_utf16(g_mydir, directory, _countof(directory))) {
+        if (b_DebugLog) WriteDebug_New2("[exemain.c] TCard is enabled but its target was not found");
+        return;
+    }
+
+    launched = ShellExecuteW(NULL, L"open", exePath,
+                             b_EnglishMenu ? L"--agent --lang en" : L"--agent --lang ja",
+                             directory, SW_HIDE);
+    if ((INT_PTR)launched <= 32 && b_DebugLog) WriteDebug_New2("[exemain.c] Failed to launch TCard agent");
+}
+
 static LONG GetTCalendarAlertEnableConfig(void)
 {
     LONG enable = GetMyRegLong("TCalendar", "Enable", -1);
@@ -1708,6 +1729,7 @@ LRESULT CALLBACK WndProc(HWND hwnd,	UINT message, WPARAM wParam, LPARAM lParam)	
 				tc_card_seed();
 				LaunchTCycleAgentIfEnabled();	// launch TCycle runtime when enabled
 				LaunchTCaptureAgentIfEnabled();	// launch TCapture agent when enabled
+				LaunchTCardAgentIfEnabled();	// launch TCard agent when enabled
 				LaunchTCalendarAlertIfEnabled();	// launch TCalendar alert runtime when enabled
 
 				SetTimer(hwnd, IDTIMER_ZOMBIECHECK, zombieCheckInterval * 1000, NULL);	//

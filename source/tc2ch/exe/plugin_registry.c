@@ -595,12 +595,11 @@ BOOL preg_get_version(const PLUGIN_RECORD* record,WCHAR* version,int capacity) {
     }
     HeapFree(GetProcessHeap(),0,data);return ok;
 }
-int preg_stop_tools(void) {
-    PLUGIN_RECORD records[PREG_KNOWN];int count=preg_load(records,PREG_KNOWN),i,stopped=0;
-    for(i=1;i<count;++i) {
-        WCHAR target[MAX_PATH];HANDLE snapshot;PROCESSENTRY32W entry={sizeof(entry)};
-        if(!records[i].enabled||!preg_resolve(records[i].path,target))continue;
-        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snapshot==INVALID_HANDLE_VALUE)continue;
+static int preg_stop_image(LPCWSTR target) {
+    int stopped=0;
+    {
+        HANDLE snapshot;PROCESSENTRY32W entry={sizeof(entry)};
+        snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snapshot==INVALID_HANDLE_VALUE)return 0;
         if(Process32FirstW(snapshot,&entry))do {
             HANDLE process;WCHAR image[MAX_PATH];DWORD length=_countof(image);
             if(_wcsicmp(entry.szExeFile,PathFindFileNameW(target))!=0||entry.th32ProcessID==GetCurrentProcessId())continue;
@@ -612,6 +611,22 @@ int preg_stop_tools(void) {
             CloseHandle(process);
         }while(Process32NextW(snapshot,&entry));
         CloseHandle(snapshot);
+    }
+    return stopped;
+}
+int preg_stop_tools(void) {
+    /* The TCard agent runs its sync and web helpers from the same folder. */
+    static const WCHAR* helpers[]={L"TCardSync.exe",L"TCardWeb.exe"};
+    PLUGIN_RECORD records[PREG_KNOWN];int count=preg_load(records,PREG_KNOWN),i,j,stopped=0;
+    for(i=0;i<count;++i) {
+        WCHAR target[MAX_PATH],helper[MAX_PATH];
+        if(!records[i].enabled||!preg_resolve(records[i].path,target))continue;
+        stopped+=preg_stop_image(target);
+        if(records[i].known!=0)continue;
+        for(j=0;j<(int)_countof(helpers);++j) {
+            wcscpy_s(helper,_countof(helper),target);
+            if(PathRemoveFileSpecW(helper)&&PathAppendW(helper,helpers[j]))stopped+=preg_stop_image(helper);
+        }
     }
     return stopped;
 }

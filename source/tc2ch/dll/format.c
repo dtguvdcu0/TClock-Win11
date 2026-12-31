@@ -159,6 +159,7 @@ static int g_customDefaultWhitespaceMode = TC_CUSTOM_WS_TRIM_EDGES;
 static char g_customDefaultFailValue[TC_CUSTOM_FAIL_MAX] = "N/A";
 static int g_customPreloadOnStartup = TC_CUSTOM_PRELOAD_DEFAULT;
 static LONG g_gipEnabled = 0;
+static LONG g_gipShort = 0;
 static int g_gipRefreshHours = 6;
 static char g_gipProvider[TC_GIP_PROVIDER_MAX] = "ipify";
 static WCHAR g_gipUrl[TC_GIP_URL_MAX] = L"";
@@ -1706,12 +1707,14 @@ void GipRead(void)
 	WCHAR urlWide[TC_GIP_URL_MAX];
 	const TC_GIP_PROVIDER* preset;
 	BOOL enabled;
+	BOOL shortV6;
 	int hours;
 
 	urlWide[0] = L'\0';
 	GetMyRegStr("ETC", "GipProvider", provider, (int)sizeof(provider), "ipify");
 	if (!provider[0]) strncpy_s(provider, sizeof(provider), "ipify", _TRUNCATE);
 	enabled = GetMyRegLong("ETC", "GipEnabled", 0) ? TRUE : FALSE;
+	shortV6 = GetMyRegLong("ETC", "GipShortV6", 0) ? TRUE : FALSE;
 	hours = (int)GetMyRegLong("ETC", "GipRefreshHours", 6);
 	if (hours < 1) hours = 1;
 	if (hours > 168) hours = 168;
@@ -1730,6 +1733,7 @@ void GipRead(void)
 	tc_gip_lock();
 	EnterCriticalSection(&g_gipLock);
 	g_gipEnabled = enabled ? 1 : 0;
+	g_gipShort = shortV6 ? 1 : 0;
 	g_gipRefreshHours = hours;
 	strncpy_s(g_gipProvider, sizeof(g_gipProvider), provider, _TRUNCATE);
 	lstrcpynW(g_gipUrl, urlWide, TC_GIP_URL_MAX);
@@ -3928,15 +3932,23 @@ static BOOL tc_wfmt_core(WCHAR* s, int sCch, char* s_info, SYSTEMTIME* pt, int b
 					char gipBuf[TC_GIP_VALUE_MAX];
 					char alignedBuf[TC_GIP_VALUE_MAX];
 					BOOL isAligned = FALSE;
+					int fixed = 15;
+					BOOL shortV6;
 					tc_gip_lock();
 					EnterCriticalSection(&g_gipLock);
 					strcpy_s(gipBuf, sizeof(gipBuf), g_gipValueUtf8);
+					shortV6 = g_gipShort ? TRUE : FALSE;
 					LeaveCriticalSection(&g_gipLock);
-					if (*(sp + 3) != L'A' && tc_gip_align(gipBuf, alignedBuf, (int)sizeof(alignedBuf))) {
+					if (shortV6 && tc_ipv6_shorten(gipBuf, alignedBuf, (int)sizeof(alignedBuf))) {
+						strcpy_s(gipBuf, sizeof(gipBuf), alignedBuf);
+						isAligned = (*(sp + 3) != L'A');
+						fixed = 16;
+					}
+					else if (*(sp + 3) != L'A' && tc_gip_align(gipBuf, alignedBuf, (int)sizeof(alignedBuf))) {
 						isAligned = TRUE;
 					}
 					if (isAligned) {
-						tc_wappend_ansi_fixed_w(&dp, &remain, alignedBuf, 15);
+						tc_wappend_ansi_fixed_w(&dp, &remain, alignedBuf, fixed);
 					}
 					else {
 						tc_wappend_ascii(&dp, &remain, gipBuf);
@@ -4536,12 +4548,19 @@ HRESULT FormatCaptureSourceW(const SYSTEMTIME* time, const SYSTEMTIME* utc, int 
     tc_gip_lock();
     if (!TryEnterCriticalSection(&g_gipLock)) { TcfFreeSource(source); return HRESULT_FROM_WIN32(ERROR_BUSY); }
     strcpy_s(gip, sizeof(gip), g_gipValueUtf8);
+    i = g_gipShort ? 1u : 0u;
     LeaveCriticalSection(&g_gipLock);
+    if (i && tc_ipv6_shorten(gip, aligned, sizeof(aligned))) {
+        strcpy_s(gip, sizeof(gip), aligned);
+        sprintf_s(aligned, sizeof(aligned), "%-16s", gip);
+        source->options |= TCF_OPT_GIP_ALIGNED;
+        fc_copy_legacy(source->labels[TCF_LABEL_GIP_ALIGNED], TCF_LABEL_CCH, aligned);
+    }
     /* GIP emits cached bytes directly today: preserve that display compatibility
        as Unicode data, without transferring a legacy byte pointer. */
     for (i = 0; i < TC_GIP_VALUE_MAX - 1 && gip[i]; i++)
         source->labels[TCF_LABEL_GIP][i] = (WCHAR)(unsigned char)gip[i];
-    if (tc_gip_align(gip, aligned, sizeof(aligned))) {
+    if (!(source->options & TCF_OPT_GIP_ALIGNED) && tc_gip_align(gip, aligned, sizeof(aligned))) {
         source->options |= TCF_OPT_GIP_ALIGNED;
         fc_copy_legacy(source->labels[TCF_LABEL_GIP_ALIGNED], TCF_LABEL_CCH, aligned);
     }

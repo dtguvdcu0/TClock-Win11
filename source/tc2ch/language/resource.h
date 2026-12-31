@@ -360,6 +360,7 @@
 #define IDC_SPIN_GIP_INTERVAL           1086
 #define IDC_GIP_PROVIDER                1087
 #define IDC_GIP_RESULT                  1088
+#define IDC_GIP_SHORT                   1077
 #define IDS_FILELIST2                   1089
 #define IDS_TICONNO2                    1090
 #define IDS_TICONINFO2                  1091

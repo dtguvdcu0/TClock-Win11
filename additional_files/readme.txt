@@ -321,6 +321,9 @@ GipEnabled=0
 GipRefreshHours=6
 グローバルIPアドレスの再取得間隔(時間)です。
 
+GipShortV6=0
+TRUE(1)なら、長いIPv6アドレスを「2400:4051..:1a2b」の形に省略して表示します。IPv4はそのままです。
+
 GipProvider=ipify
 グローバルIP取得に使うプロバイダです。プロパティのキーワードページから選択できます。
 

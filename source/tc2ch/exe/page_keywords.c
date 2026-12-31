@@ -63,6 +63,9 @@ INT_PTR CALLBACK PageKeywordProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM 
 			case IDC_GIP_ENABLE:
 				if (code == BN_CLICKED) UpdateGipControls(hDlg);
 				break;
+			case IDC_GIP_SHORT:
+				if (code == BN_CLICKED) UpdateGipResult(hDlg);
+				break;
 			}
 			SendPSChanged(hDlg);
 			return TRUE;
@@ -88,6 +91,7 @@ static void OnInit(HWND hDlg)
 	LoadKeywordList(hDlg, IDC_VPN_KEYWORD1, "VPN", "VPNKeywords", "VPN_Keyword");
 	LoadKeywordList(hDlg, IDC_VPN_EXCLUDE1, "VPN", "VPNExcludeKeywords", "VPN_Exclude");
 	CheckDlgButton(hDlg, IDC_GIP_ENABLE, GetMyRegLong("ETC", "GipEnabled", 0) ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(hDlg, IDC_GIP_SHORT, GetMyRegLong("ETC", "GipShortV6", 0) ? BST_CHECKED : BST_UNCHECKED);
 	{
 		UINT hours = (UINT)GetMyRegLong("ETC", "GipRefreshHours", 6);
 		if (hours < 1) hours = 1;
@@ -191,15 +195,21 @@ static void UpdateGipControls(HWND hDlg)
 	EnableDlgItem(hDlg, IDC_GIP_INTERVAL, enabled);
 	EnableDlgItem(hDlg, IDC_SPIN_GIP_INTERVAL, enabled);
 	EnableDlgItem(hDlg, IDC_GIP_PROVIDER, enabled);
+	EnableDlgItem(hDlg, IDC_GIP_SHORT, enabled);
 }
 
 static void UpdateGipResult(HWND hDlg)
 {
 	char value[128];
+	char brief[32];
 	char line[160];
 
 	GetMyRegStr("ETC", "GipLastValue", value, (int)sizeof(value), "N/A");
 	if (!value[0]) lstrcpyn(value, "N/A", (int)sizeof(value));
+	/* Show the address the way the clock will show it. */
+	if (IsDlgButtonChecked(hDlg, IDC_GIP_SHORT) == BST_CHECKED && tc_ipv6_shorten(value, brief, (int)sizeof(brief))) {
+		lstrcpyn(value, brief, (int)sizeof(value));
+	}
 	if (b_EnglishMenu) wsprintf(line, "[GIP] Result: %s", value);
 	else wsprintf(line, "[GIP] 実行結果: %s", value);
 	SetDlgItemTextUTF8Strict(hDlg, IDC_GIP_RESULT, line);
@@ -231,6 +241,7 @@ void OnApply(HWND hDlg)
 	ClearLegacyKeywordList("VPN", "VPN_Exclude");
 
 	SetMyRegLongDef("ETC", "GipEnabled", (IsDlgButtonChecked(hDlg, IDC_GIP_ENABLE) == BST_CHECKED) ? 1 : 0);
+	SetMyRegLongDef("ETC", "GipShortV6", (IsDlgButtonChecked(hDlg, IDC_GIP_SHORT) == BST_CHECKED) ? 1 : 0);
 	hours = GetDlgItemInt(hDlg, IDC_GIP_INTERVAL, &translated, FALSE);
 	if (!translated) hours = 6;
 	if (hours < 1) hours = 1;

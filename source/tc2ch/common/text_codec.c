@@ -187,6 +187,36 @@ HANDLE tc_find_first_file_utf8_compat(const char* path, WIN32_FIND_DATAW* findDa
     return FindFirstFileW(wPath, findData);
 }
 
+/* Shorten a long IPv6 address to its first two groups and its last group,
+   e.g. "2400:4051..:1a2b" (16 characters at most). */
+BOOL tc_ipv6_shorten(const char* src, char* out, int outCch)
+{
+    const char* tail;
+    int len, i, colons = 0, headLen = 0, tailLen;
+    if (!src || !out || outCch < 17) return FALSE;
+    len = (int)strlen(src);
+    for (i = 0; i < len; ++i) {
+        char c = src[i];
+        if (c == ':') {
+            if (++colons == 2) headLen = i;
+        }
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return FALSE;
+        }
+    }
+    if (colons < 2) return FALSE;
+    if (len <= 16) {
+        strcpy_s(out, outCch, src);
+        return TRUE;
+    }
+    tail = strrchr(src, ':') + 1;
+    tailLen = len - (int)(tail - src);
+    if (headLen > 0 && src[headLen - 1] == ':') --headLen;
+    if (headLen < 1 || headLen > 9 || tailLen < 1 || tailLen > 4) return FALSE;
+    sprintf_s(out, outCch, "%.*s..:%s", headLen, src, tail);
+    return TRUE;
+}
+
 BOOL tc_text_codec_selfcheck(void)
 {
     const char* s = "codec-selfcheck";

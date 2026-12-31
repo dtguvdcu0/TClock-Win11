@@ -19,6 +19,8 @@ int tc_ansi_bytes_to_utf16_compat(UINT preferredCodePage, const char* ansi, int 
 BOOL tc_path_utf8_or_ansi_to_utf16(const char* path, wchar_t* outWide, int outWideCch);
 HANDLE tc_find_first_file_utf8_compat(const char* path, WIN32_FIND_DATAW* findData);
 UINT tc_current_ansi_codepage(void);
+/* Shortens a long IPv6 text to "head..:tail"; FALSE when src is not IPv6. */
+BOOL tc_ipv6_shorten(const char* src, char* out, int outCch);
 BOOL tc_text_codec_selfcheck(void);
 
 #ifdef __cplusplus

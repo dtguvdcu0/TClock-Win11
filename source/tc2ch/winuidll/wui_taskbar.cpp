@@ -9,6 +9,7 @@
 #include "../common/clock_relayout.h"
 #include <ocidl.h>
 #include <xamlom.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -599,7 +600,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         NativeCenter(slot, scale);
     }
     // The shell panel sits inside the button padding. The image is moved, without
-    // changing the layout, to the centre of the button on whole physical pixels.
+    // changing the layout, to the centre of the clock area on whole physical pixels.
     // The offset truncates like the clock module's integer division, which places
     // detached image clocks against the same frame origin.
     void NativeCenter(int slot, double scale) {
@@ -608,11 +609,14 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         if (!button || !image.IsLoaded() || image.ActualWidth() <= 0 || button.ActualWidth() <= 0) return;
         auto shift = image.RenderTransform().try_as<Media::TranslateTransform>();
         if (!shift) { shift = Media::TranslateTransform(); image.RenderTransform(shift); }
+        auto area = NativeArea(image, button);
         auto origin = image.TransformToVisual(button).TransformPoint({0, 0});
         double baseX = origin.X - shift.X(), baseY = origin.Y - shift.Y();
         auto pixels = [scale](double value) { return std::llround(value * scale); };
-        double targetX = static_cast<double>((pixels(button.ActualWidth()) - pixels(image.ActualWidth())) / 2) / scale;
-        double targetY = static_cast<double>((pixels(button.ActualHeight()) - pixels(image.ActualHeight())) / 2) / scale;
+        double targetX = static_cast<double>(pixels(area.left) +
+            (pixels(area.right) - pixels(area.left) - pixels(image.ActualWidth())) / 2) / scale;
+        double targetY = static_cast<double>(pixels(area.top) +
+            (pixels(area.bottom) - pixels(area.top) - pixels(image.ActualHeight())) / 2) / scale;
         double x = std::round((targetX - baseX) * scale) / scale;
         double y = std::round((targetY - baseY) * scale) / scale;
         if (!(std::abs(shift.X() - x) < 0.01) || !(std::abs(shift.Y() - y) < 0.01)) {
@@ -634,7 +638,58 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         }
         return button ? button : fallback;
     }
-    // Publishes the shell clock button bounds, relative to its taskbar, on the clock
+    // The first shown icon view at or below the given element.
+    static FrameworkElement NativeIcon(DependencyObject const& node, int depth = 0) {
+        auto element = node.try_as<FrameworkElement>();
+        if (element) {
+            if (element.Visibility() != Visibility::Visible || element.ActualWidth() <= 0) return nullptr;
+            if (winrt::get_class_name(element) == L"SystemTray.IconView") return element;
+        }
+        if (depth >= 6) return nullptr;
+        for (int i = 0, count = Media::VisualTreeHelper::GetChildrenCount(node); i < count; ++i)
+            if (auto found = NativeIcon(Media::VisualTreeHelper::GetChild(node, i), depth + 1)) return found;
+        return nullptr;
+    }
+    // The part of the shell clock button that belongs to the clock, in button coordinates.
+    // The button also holds the notification bell: beside the clock on a horizontal
+    // taskbar, below it on a side taskbar. The bell stays with the shell, so TClock
+    // neither covers it nor takes its clicks.
+    struct NativeSpan { double left, top, right, bottom; };
+    static NativeSpan NativeArea(FrameworkElement const& block, FrameworkElement const& button) {
+        NativeSpan area{0, 0, button.ActualWidth(), button.ActualHeight()};
+        FrameworkElement own{nullptr};
+        double ownX = 0, ownY = 0;
+        DependencyObject child = block;
+        for (int depth = 0; depth < 16 && child && child != button; ++depth) {
+            auto parent = Media::VisualTreeHelper::GetParent(child);
+            if (!parent) break;
+            if (own) {
+                for (int i = 0, count = Media::VisualTreeHelper::GetChildrenCount(parent); i < count; ++i) {
+                    auto sibling = Media::VisualTreeHelper::GetChild(parent, i);
+                    if (sibling == child) continue;
+                    auto icon = NativeIcon(sibling);
+                    if (!icon) continue;
+                    // The icon bounds the clock area on the side where its centre lies.
+                    auto point = icon.TransformToVisual(button).TransformPoint({0, 0});
+                    double right = point.X + icon.ActualWidth(), bottom = point.Y + icon.ActualHeight();
+                    double x = (point.X + right) / 2 - ownX, y = (point.Y + bottom) / 2 - ownY;
+                    if (std::abs(x) >= std::abs(y)) {
+                        if (x > 0) area.right = (std::min)(area.right, static_cast<double>(point.X));
+                        else area.left = (std::max)(area.left, right);
+                    } else if (y > 0) area.bottom = (std::min)(area.bottom, static_cast<double>(point.Y));
+                    else area.top = (std::max)(area.top, bottom);
+                }
+            } else if (auto element = parent.try_as<FrameworkElement>();
+                element && winrt::get_class_name(element) == L"SystemTray.IconView") {
+                own = element;
+                auto point = own.TransformToVisual(button).TransformPoint({0, 0});
+                ownX = point.X + own.ActualWidth() / 2; ownY = point.Y + own.ActualHeight() / 2;
+            }
+            child = parent;
+        }
+        return area;
+    }
+    // Publishes the bounds of the shell clock's area, relative to its taskbar, on the clock
     // window that covers it: the main clock window, or the secondary clock window that
     // sent the frame. The main clock window then lays out both.
     void NativePublish(int slot, FrameworkElement const& block, HWND bridge) {
@@ -652,11 +707,12 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             if (std::isfinite(scale) && scale > 0 &&
                 std::abs(size.Width * scale - (host.right - host.left)) <= 2 &&
                 std::abs(size.Height * scale - (host.bottom - host.top)) <= 2) {
+                auto area = NativeArea(block, button);
                 auto point = button.TransformToVisual(nullptr).TransformPoint({0, 0});
-                long long left = std::llround(host.left + point.X * scale) - task.left;
-                long long top = std::llround(host.top + point.Y * scale) - task.top;
-                long long width = std::llround(button.ActualWidth() * scale);
-                long long height = std::llround(button.ActualHeight() * scale);
+                long long left = std::llround(host.left + point.X * scale) + std::llround(area.left * scale) - task.left;
+                long long top = std::llround(host.top + point.Y * scale) + std::llround(area.top * scale) - task.top;
+                long long width = std::llround(area.right * scale) - std::llround(area.left * scale);
+                long long height = std::llround(area.bottom * scale) - std::llround(area.top * scale);
                 if (left >= 0 && top >= 0 && width > 0 && height > 0 &&
                     left < 65536 && top < 65536 && width < 65536 && height < 65536)
                     value = static_cast<UINT_PTR>(left) | static_cast<UINT_PTR>(top) << 16 |

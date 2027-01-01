@@ -251,6 +251,37 @@ static void ext_enable_controls(HWND dialog)
     if(page&&mode==EXT_MODE_LED)ext_enable_led(dialog,page,enabled);
 }
 
+/* Non-LED modes: the preview frame follows the actual clock height. It never gets smaller
+   than the resource layout and stops at the page bottom; a taller clock is drawn scaled.
+   Returns TRUE when the frame was resized (the repaint that follows draws the clock). */
+static BOOL ext_fit_preview(HWND dialog, int actualHeight)
+{
+    HWND preview = ext_get_control(dialog, IDC_EXT_PREVIEW);
+    HWND label = ext_get_control(dialog, IDC_EXT_EFFECTIVE);
+    HWND group = NULL, child;
+    RECT unit = { 0, 0, 1, 48 }, low = { 0, 0, 1, 33 }, gap = { 0, 0, 1, 10 }, now, box;
+    int wanted;
+    if (!preview || !label) return FALSE;
+    for (child = GetWindow(dialog, GW_CHILD); child && !group; child = GetWindow(child, GW_HWNDNEXT)) {
+        WCHAR cls[24];
+        GetClassNameW(child, cls, _countof(cls));
+        if (!lstrcmpW(cls, L"Button") && (GetWindowLongPtrW(child, GWL_STYLE) & BS_TYPEMASK) == BS_GROUPBOX) group = child;
+    }
+    if (!group) return FALSE;
+    /* Resource layout: preview 33 high at y 204, size text 1 below it, group from y 192 to
+       10 below the text. 48 keeps the group inside the 270 high page. */
+    MapDialogRect(dialog, &unit); MapDialogRect(dialog, &low); MapDialogRect(dialog, &gap);
+    wanted = max(low.bottom, min(unit.bottom, actualHeight + 4));
+    GetWindowRect(preview, &now); MapWindowPoints(NULL, dialog, (POINT*)&now, 2);
+    if (now.bottom - now.top == wanted) return FALSE;
+    GetWindowRect(group, &box); MapWindowPoints(NULL, dialog, (POINT*)&box, 2);
+    SetWindowPos(preview, NULL, 0, 0, now.right - now.left, wanted, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(label, NULL, now.left, now.top + wanted + gap.bottom / 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(group, NULL, 0, 0, box.right - box.left, now.top + wanted + gap.bottom / 10 + gap.bottom - box.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(dialog, NULL, TRUE);
+    return TRUE;
+}
+
 static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
 {
     ACS_OPTIONS options;
@@ -260,7 +291,7 @@ static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
     WCHAR label[96];
     HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
     UINT dpi = acs_get_dpi(tray);
-    BOOL vertical = FALSE;
+    BOOL vertical = FALSE, reduced = FALSE;
     FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
     if (!ext_read_options(dialog, &options, FALSE) || !ext_load_preview(page, options.mode, options.face)) {
         const WCHAR* error = b_EnglishMenu ? L"Clock images unavailable" : L"時計画像を読み込めません";
@@ -282,7 +313,7 @@ static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
         if (!led_get_size(options.diameter,cross,dpi,vertical,led_get_columns(page->ledPreview,&time),&actual)) return;
         shown=actual;
         double scale=min(1.0,min((rect.right-rect.left-4)/(double)actual.cx,(rect.bottom-rect.top-4)/(double)actual.cy));
-        shown.cx=max(1,(LONG)(actual.cx*scale));shown.cy=max(1,(LONG)(actual.cy*scale));
+        shown.cx=max(1,(LONG)(actual.cx*scale));shown.cy=max(1,(LONG)(actual.cy*scale));reduced=scale<1.0;
         if(led_render_preview(page->ledPreview,shown,&time,GetTickCount64(),page->ledSection==2?page->ledMessage:-1,(page->ledSection==2&&page->ledPlaying)&&IsWindowVisible(dialog))){
             x=rect.left+(rect.right-rect.left-shown.cx)/2+MulDiv(options.offsetX,(int)(dpi*scale),96);
             y=rect.top+(rect.bottom-rect.top-shown.cy)/2+MulDiv(options.offsetY,(int)(dpi*scale),96);
@@ -300,11 +331,13 @@ static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
         vertical = vertical && options.flipStacked;
         if (!diameter || !flp_get_mode_size(options.mode, diameter, vertical, options.seconds, options.colon, &size)) return;
         swprintf_s(label, _countof(label), b_EnglishMenu ? L"Actual size: %ld x %ld px" : L"実際のサイズ: %ld x %ld px", size.cx, size.cy);
+        if (ext_fit_preview(dialog, size.cy)) return;
         shown = diameter;
         while (shown > 1 && (size.cx > rect.right-rect.left-4 || size.cy > rect.bottom-rect.top-4)) {
             --shown;
             flp_get_mode_size(options.mode, shown, vertical, options.seconds, options.colon, &size);
         }
+        reduced = shown < diameter;
         slot.left = rect.left+(rect.right-rect.left-size.cx)/2;
         slot.top = rect.top+(rect.bottom-rect.top-size.cy)/2;
         slot.right = slot.left+size.cx; slot.bottom = slot.top+size.cy;
@@ -329,10 +362,12 @@ static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
         diameter = acs_get_diameter(options.diameter, cross, dpi);
         swprintf_s(label, _countof(label), b_EnglishMenu ? L"Actual diameter: %d px" : L"実際の直径: %d px", diameter);
         if (!diameter) return;
+        if (ext_fit_preview(dialog, diameter + 2)) return;
         // Fit the preview while reporting the real taskbar diameter above.
         {
             int shown = min(diameter, min(rect.right-rect.left-4, rect.bottom-rect.top-4));
             if (shown < 4) return;
+            reduced = shown < diameter;
             margin = 1;
             slot.left = rect.left+(rect.right-rect.left-shown-margin*2)/2;
             slot.top = rect.top+(rect.bottom-rect.top-shown-margin*2)/2;
@@ -347,6 +382,7 @@ static void ext_paint_preview(HWND dialog, EXT_PAGE* page, HDC dc, RECT rect)
     }
     {
         WCHAR previous[96];
+        if (reduced) wcscat_s(label, _countof(label), b_EnglishMenu ? L" (shown smaller)" : L"（縮小して表示）");
         ext_get_text(dialog, IDC_EXT_EFFECTIVE, previous, _countof(previous));
         if (lstrcmpW(previous, label)) ext_set_text(dialog, IDC_EXT_EFFECTIVE, label);
     }

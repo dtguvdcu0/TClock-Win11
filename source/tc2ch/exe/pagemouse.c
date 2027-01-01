@@ -850,10 +850,10 @@ static void LayoutMouseRows(HWND hDlg)
 	int radio_y;
 	int zone_y;
 
-	group_y_dlu = 43;
-	button_y_dlu = 51;
-	radio_y_dlu = 67;
-	zone_y_dlu = 83;
+	group_y_dlu = 63;
+	button_y_dlu = 77;
+	radio_y_dlu = 98;
+	zone_y_dlu = 115;
 	group_y = DlgYFromDlu(hDlg, group_y_dlu);
 	button_y = DlgYFromDlu(hDlg, button_y_dlu);
 	radio_y = DlgYFromDlu(hDlg, radio_y_dlu);
@@ -875,7 +875,7 @@ static void LayoutZoneRows(HWND hDlg, BOOL show_zone, BOOL show_file, BOOL show_
 {
 	int next_y;
 	int zone_row_y;
-	const int row_pitch = DlgYFromDlu(hDlg, 16);
+	const int row_pitch = DlgYFromDlu(hDlg, 18);
 	const int file_gap = 0;
 	BOOL show_zone2_file = show_zone2 && IsMousePathFunc(zone_func[1]);
 	BOOL show_zone3_file = show_zone3 && IsMousePathFunc(zone_func[2]);

@@ -18,7 +18,7 @@ enum {
 typedef struct CHM_CONTROL { HWND hwnd; int group, x, y; } CHM_CONTROL;
 typedef struct CHM_PAGE {
     BOOL loading, dirty;
-    int days, tab, playing, count, repeatLayout;
+    int days, tab, playing, count;
     CHM_CONTROL controls[96];
 } CHM_PAGE;
 extern BOOL b_EnglishMenu;
@@ -42,7 +42,7 @@ static void chm_label(HWND dlg,int group,LPCWSTR text,int x,int y,int w)
 static void chm_heading(HWND dlg,int group,LPCWSTR text,int y,int width)
 {
     chm_label(dlg,group,text,8,y,width);
-    chm_add(dlg,group,-1,L"STATIC",L"",SS_ETCHEDHORZ,12+width,y+5,192-width,1);
+    chm_add(dlg,group,-1,L"STATIC",L"",SS_ETCHEDHORZ,12+width,y+5,208-width,1);
 }
 static void chm_text(HWND dlg,int id,LPCWSTR text)
 {
@@ -158,24 +158,6 @@ static void chm_preview(HWND dlg)
     } else swprintf_s(summary,_countof(summary),CHM_TEXT("\u5bfe\u8c61 %d\uff5e24\u6642","Hours: %d to 24"),start);
     chm_text(dlg,CHM_SUMMARY,summary);
 }
-static void chm_arrange(HWND dlg)
-{
-    CHM_PAGE* p=chm_get(dlg);
-    int repeat=IsDlgButtonChecked(dlg,IDC_CHECK_ENABLE_CUCKOOCLOCK)!=0,i;
-    RECT firstGap={0,repeat?113:101,0,repeat?116:109};
-    RECT lastGap={0,repeat?158:151,0,repeat?161:159};
-    if(p->repeatLayout==repeat)return;
-    MapDialogRect(dlg,&firstGap);MapDialogRect(dlg,&lastGap);
-    for(i=0;i<p->count;++i){
-        CHM_CONTROL* c=&p->controls[i];RECT r;
-        if(c->group!=2||c->y<116||c->y>=196)continue;
-        r.left=c->x;r.top=c->y+(c->y<158?(repeat?0:-7):(repeat?3:1));
-        r.right=r.left;r.bottom=r.top;MapDialogRect(dlg,&r);
-        if(c->y>=158)r.top+=(firstGap.bottom-firstGap.top)-(lastGap.bottom-lastGap.top);
-        SetWindowPos(c->hwnd,NULL,r.left,r.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-    }
-    p->repeatLayout=repeat;
-}
 static void chm_update(HWND dlg)
 {
     CHM_PAGE* p=chm_get(dlg);int i;
@@ -184,7 +166,6 @@ static void chm_update(HWND dlg)
     BOOL counted=IsDlgButtonChecked(dlg,IDC_CHECK_ENABLE_CUCKOOCLOCK)!=0;
     HWND countHint=GetDlgItem(dlg,CHM_COUNT_HINT);
     int secondIds[]={CHM_DIR2,CHM_MIN2,CHM_SEC2,IDC_CHIME_WAV2,IDC_CHIME_WAV_BROWSE2,IDC_PLAY_WAV2};
-    chm_arrange(dlg);
     for(i=0;i<p->count;++i){
         CHM_CONTROL* c=&p->controls[i];
         if(c->group){ShowWindow(c->hwnd,c->group==p->tab+1&&(c->hwnd!=countHint||counted)?SW_SHOW:SW_HIDE);EnableWindow(c->hwnd,enabled);}
@@ -255,63 +236,63 @@ static void chm_init(HWND dlg)
     CHM_PAGE* p=(CHM_PAGE*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*p));TCITEMW tab={0};int i,value;
     WCHAR text[24];LPCWSTR days[]={L"\u65e5",L"\u6708",L"\u706b",L"\u6c34",L"\u6728",L"\u91d1",L"\u571f"};
     LPCWSTR englishDays[]={L"Su",L"Mo",L"Tu",L"We",L"Th",L"Fr",L"Sa"};
-    if(!p)return;SetWindowLongPtrW(dlg,GWLP_USERDATA,(LONG_PTR)p);p->loading=TRUE;p->repeatLayout=-1;
+    if(!p)return;SetWindowLongPtrW(dlg,GWLP_USERDATA,(LONG_PTR)p);p->loading=TRUE;
     chm_add(dlg,0,IDC_CHECK_ENABLE_CHIME,L"BUTTON",CHM_TEXT("\u6642\u5831\u3092\u6709\u52b9\u306b\u3059\u308b","Enable chimes"),BS_AUTOCHECKBOX|WS_TABSTOP,8,8,160,11);
-    chm_add(dlg,0,CHM_TAB,WC_TABCONTROLW,L"",WS_TABSTOP,8,24,198,17);
+    chm_add(dlg,0,CHM_TAB,WC_TABCONTROLW,L"",WS_TABSTOP,8,24,214,17);
     tab.mask=TCIF_TEXT;tab.pszText=(LPWSTR)CHM_TEXT("\u66dc\u65e5\u30fb\u6642\u523b","Days / time");SendDlgItemMessageW(dlg,CHM_TAB,TCM_INSERTITEMW,0,(LPARAM)&tab);
     tab.pszText=(LPWSTR)CHM_TEXT("\u97f3\u30fb\u70b9\u6ec5","Sound / blink");SendDlgItemMessageW(dlg,CHM_TAB,TCM_INSERTITEMW,1,(LPARAM)&tab);
-    chm_heading(dlg,1,CHM_TEXT("\u9cf4\u3089\u3059\u65e5","Days"),44,40);
-    chm_label(dlg,1,CHM_TEXT("\u7e70\u308a\u8fd4\u3057","Repeat"),8,59,44);
-    chm_add(dlg,1,CHM_REPEAT,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,52,56,100,90);
+    chm_heading(dlg,1,CHM_TEXT("\u9cf4\u3089\u3059\u65e5","Days"),48,40);
+    chm_label(dlg,1,CHM_TEXT("\u7e70\u308a\u8fd4\u3057","Repeat"),13,65,44);
+    chm_add(dlg,1,CHM_REPEAT,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,57,62,100,90);
     chm_item(dlg,CHM_REPEAT,CHM_TEXT("\u6bce\u65e5","Every day"));chm_item(dlg,CHM_REPEAT,CHM_TEXT("\u5e73\u65e5\uff08\u6708\uff5e\u91d1\uff09","Weekdays (Mon-Fri)"));
     chm_item(dlg,CHM_REPEAT,CHM_TEXT("\u571f\u65e5","Weekends"));chm_item(dlg,CHM_REPEAT,CHM_TEXT("\u66dc\u65e5\u3092\u6307\u5b9a","Custom"));
-    for(i=0;i<7;++i){int day=(i+1)%7;chm_add(dlg,1,CHM_DAY0+day,L"BUTTON",b_EnglishMenu?englishDays[day]:days[day],BS_AUTOCHECKBOX|BS_PUSHLIKE|WS_TABSTOP,52+i*19,72,17,14);}
-    chm_heading(dlg,1,CHM_TEXT("\u9cf4\u3089\u3059\u6642\u9593\u5e2f","Hours"),92,62);
-    chm_label(dlg,1,CHM_TEXT("\u5bfe\u8c61\u306e\u6642\u523b","From / to"),8,107,44);
-    chm_add(dlg,1,IDC_EDIT_CHIME_START,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,52,104,34,150);
-    chm_label(dlg,1,CHM_TEXT("\u6642 \uff5e","to"),89,107,22);
-    chm_add(dlg,1,IDC_EDIT_CHIME_END,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,112,104,34,150);
-    chm_label(dlg,1,CHM_TEXT("\u6642","h"),149,107,12);
-    chm_label(dlg,1,CHM_TEXT("0\uff5e24\u6642\u3067\u7d42\u65e5\u3002","0 to 24: all day."),52,119,145);
-    chm_heading(dlg,1,CHM_TEXT("\u6bce\u6642\u306e\u30bf\u30a4\u30df\u30f3\u30b0","Hourly timing"),136,70);
+    for(i=0;i<7;++i){int day=(i+1)%7;chm_add(dlg,1,CHM_DAY0+day,L"BUTTON",b_EnglishMenu?englishDays[day]:days[day],BS_AUTOCHECKBOX|BS_PUSHLIKE|WS_TABSTOP,57+i*19,80,17,14);}
+    chm_heading(dlg,1,CHM_TEXT("\u9cf4\u3089\u3059\u6642\u9593\u5e2f","Hours"),104,62);
+    chm_label(dlg,1,CHM_TEXT("\u5bfe\u8c61\u306e\u6642\u523b","From / to"),13,121,44);
+    chm_add(dlg,1,IDC_EDIT_CHIME_START,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,57,118,34,150);
+    chm_label(dlg,1,CHM_TEXT("\u6642 \uff5e","to"),94,121,22);
+    chm_add(dlg,1,IDC_EDIT_CHIME_END,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,117,118,34,150);
+    chm_label(dlg,1,CHM_TEXT("\u6642","h"),154,121,12);
+    chm_label(dlg,1,CHM_TEXT("0\uff5e24\u6642\u3067\u7d42\u65e5\u3002","0 to 24: all day."),57,135,145);
+    chm_heading(dlg,1,CHM_TEXT("\u6bce\u6642\u306e\u30bf\u30a4\u30df\u30f3\u30b0","Hourly timing"),153,70);
     for(i=0;i<2;++i){
-        int y=148+i*16;
-        if(i)chm_add(dlg,1,IDC_CHECK_ENABLE_CHIME2,L"BUTTON",CHM_TEXT("\u7b2c2\u6642\u5831","Second"),BS_AUTOCHECKBOX|WS_TABSTOP,8,y+2,44,11);
-        else chm_label(dlg,1,CHM_TEXT("\u57fa\u672c\u306e\u6642\u5831","Main"),8,y+3,44);
-        chm_label(dlg,1,CHM_TEXT("\u6b63\u6642\u306e","Hour"),52,y+3,23);
-        chm_add(dlg,1,i?CHM_DIR2:CHM_DIR,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP,75,y,32,50);
+        int y=167+i*18;
+        if(i)chm_add(dlg,1,IDC_CHECK_ENABLE_CHIME2,L"BUTTON",CHM_TEXT("\u7b2c2\u6642\u5831","Second"),BS_AUTOCHECKBOX|WS_TABSTOP,13,y+2,44,11);
+        else chm_label(dlg,1,CHM_TEXT("\u57fa\u672c\u306e\u6642\u5831","Main"),13,y+3,44);
+        chm_label(dlg,1,CHM_TEXT("\u6b63\u6642\u306e","Hour"),57,y+3,23);
+        chm_add(dlg,1,i?CHM_DIR2:CHM_DIR,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP,80,y,32,50);
         chm_item(dlg,i?CHM_DIR2:CHM_DIR,CHM_TEXT("\u5f8c","After"));
         chm_item(dlg,i?CHM_DIR2:CHM_DIR,CHM_TEXT("\u524d","Before"));
-        chm_add(dlg,1,i?CHM_MIN2:CHM_MIN,L"EDIT",L"0",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,110,y,22,13);
-        chm_label(dlg,1,CHM_TEXT("\u5206","m"),134,y+3,10);
-        chm_add(dlg,1,i?CHM_SEC2:CHM_SEC,L"EDIT",L"0",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,146,y,22,13);
-        chm_label(dlg,1,CHM_TEXT("\u79d2","s"),170,y+3,12);
+        chm_add(dlg,1,i?CHM_MIN2:CHM_MIN,L"EDIT",L"0",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,115,y,22,13);
+        chm_label(dlg,1,CHM_TEXT("\u5206","m"),139,y+3,10);
+        chm_add(dlg,1,i?CHM_SEC2:CHM_SEC,L"EDIT",L"0",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,151,y,22,13);
+        chm_label(dlg,1,CHM_TEXT("\u79d2","s"),175,y+3,12);
     }
-    chm_heading(dlg,2,CHM_TEXT("\u57fa\u672c\u306e\u6642\u5831","Main chime"),44,55);
-    chm_add(dlg,2,IDC_CHIME_WAV,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP,8,56,163,13);
-    chm_add(dlg,2,IDC_CHIME_WAV_BROWSE,L"BUTTON",CHM_TEXT("\u53c2\u7167\u2026","Browse..."),WS_TABSTOP,174,56,32,14);
-    chm_label(dlg,2,CHM_TEXT("WAV\u30d5\u30a1\u30a4\u30eb","WAV file"),8,75,70);
-    chm_add(dlg,2,IDC_PLAY_WAV,L"BUTTON",CHM_TEXT("\u8a66\u8074","Play"),WS_TABSTOP,137,72,32,14);
-    chm_add(dlg,2,IDC_PLAY_WAV_STOP,L"BUTTON",CHM_TEXT("\u505c\u6b62","Stop"),WS_TABSTOP,174,72,32,14);
-    chm_label(dlg,2,CHM_TEXT("\u9cf4\u3089\u3057\u65b9","Repeat"),8,91,44);
-    chm_add(dlg,2,CHM_ONCE,L"BUTTON",CHM_TEXT("1\u56de","Once"),BS_AUTORADIOBUTTON|WS_GROUP|WS_TABSTOP,58,88,34,12);
-    chm_add(dlg,2,IDC_CHECK_ENABLE_CUCKOOCLOCK,L"BUTTON",CHM_TEXT("\u6642\u523b\u306e\u6570\u3060\u3051","Hour count"),BS_AUTORADIOBUTTON|WS_TABSTOP,94,88,100,12);
-    chm_add(dlg,2,CHM_COUNT_HINT,L"STATIC",L"",SS_LEFT,8,103,198,10);
-    chm_heading(dlg,2,CHM_TEXT("\u7b2c2\u6642\u5831","Second chime"),116,55);
-    chm_add(dlg,2,IDC_CHIME_WAV2,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP,8,128,163,13);
-    chm_add(dlg,2,IDC_CHIME_WAV_BROWSE2,L"BUTTON",CHM_TEXT("\u53c2\u7167\u2026","Browse..."),WS_TABSTOP,174,128,32,14);
-    chm_add(dlg,2,CHM_SECOND_HINT,L"STATIC",L"",SS_LEFT,8,147,120,10);
-    chm_add(dlg,2,IDC_PLAY_WAV2,L"BUTTON",CHM_TEXT("\u8a66\u8074","Play"),WS_TABSTOP,137,144,32,14);
-    chm_add(dlg,2,IDC_PLAY_WAV_STOP2,L"BUTTON",CHM_TEXT("\u505c\u6b62","Stop"),WS_TABSTOP,174,144,32,14);
-    chm_heading(dlg,2,CHM_TEXT("\u6642\u8a08\u306e\u70b9\u6ec5","Clock blink"),158,55);
-    chm_add(dlg,2,IDC_CHECK_ENABLE_CHIME_BLINK,L"BUTTON",CHM_TEXT("\u57fa\u672c\u6642\u5831\u306e\u30bf\u30a4\u30df\u30f3\u30b0\u3067\u70b9\u6ec5","Blink with the main chime"),BS_AUTOCHECKBOX|WS_TABSTOP,8,170,155,11);
-    chm_add(dlg,2,IDC_EDIT_CHIME_BLINK,L"EDIT",L"3",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,169,168,23,13);
-    chm_label(dlg,2,CHM_TEXT("\u56de","x"),196,171,10);
-    chm_add(dlg,2,CHM_STATUS,L"STATIC",L"",SS_LEFT,8,183,198,9);
-    chm_add(dlg,0,-1,L"STATIC",L"",SS_ETCHEDHORZ,8,196,198,1);
-    chm_label(dlg,0,CHM_TEXT("\u3053\u306e\u8a2d\u5b9a\u3067\u9cf4\u308b\u6642\u523b","Upcoming chimes"),8,199,198);
-    chm_add(dlg,0,CHM_NEXT,L"STATIC",L"",SS_LEFT,8,210,198,10);
-    chm_add(dlg,0,CHM_SUMMARY,L"STATIC",L"",SS_LEFT,8,221,198,9);
+    chm_heading(dlg,2,CHM_TEXT("\u57fa\u672c\u306e\u6642\u5831","Main chime"),48,55);
+    chm_add(dlg,2,IDC_CHIME_WAV,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP,13,62,174,13);
+    chm_add(dlg,2,IDC_CHIME_WAV_BROWSE,L"BUTTON",CHM_TEXT("\u53c2\u7167\u2026","Browse..."),WS_TABSTOP,190,62,32,14);
+    chm_label(dlg,2,CHM_TEXT("WAV\u30d5\u30a1\u30a4\u30eb","WAV file"),13,83,70);
+    chm_add(dlg,2,IDC_PLAY_WAV,L"BUTTON",CHM_TEXT("\u8a66\u8074","Play"),WS_TABSTOP,153,80,32,14);
+    chm_add(dlg,2,IDC_PLAY_WAV_STOP,L"BUTTON",CHM_TEXT("\u505c\u6b62","Stop"),WS_TABSTOP,190,80,32,14);
+    chm_label(dlg,2,CHM_TEXT("\u9cf4\u3089\u3057\u65b9","Repeat"),13,101,44);
+    chm_add(dlg,2,CHM_ONCE,L"BUTTON",CHM_TEXT("1\u56de","Once"),BS_AUTORADIOBUTTON|WS_GROUP|WS_TABSTOP,63,98,34,12);
+    chm_add(dlg,2,IDC_CHECK_ENABLE_CUCKOOCLOCK,L"BUTTON",CHM_TEXT("\u6642\u523b\u306e\u6570\u3060\u3051","Hour count"),BS_AUTORADIOBUTTON|WS_TABSTOP,99,98,100,12);
+    chm_add(dlg,2,CHM_COUNT_HINT,L"STATIC",L"",SS_LEFT,13,115,209,10);
+    chm_heading(dlg,2,CHM_TEXT("\u7b2c2\u6642\u5831","Second chime"),131,55);
+    chm_add(dlg,2,IDC_CHIME_WAV2,L"EDIT",L"",ES_AUTOHSCROLL|WS_TABSTOP,13,145,174,13);
+    chm_add(dlg,2,IDC_CHIME_WAV_BROWSE2,L"BUTTON",CHM_TEXT("\u53c2\u7167\u2026","Browse..."),WS_TABSTOP,190,145,32,14);
+    chm_add(dlg,2,CHM_SECOND_HINT,L"STATIC",L"",SS_LEFT,13,166,120,10);
+    chm_add(dlg,2,IDC_PLAY_WAV2,L"BUTTON",CHM_TEXT("\u8a66\u8074","Play"),WS_TABSTOP,153,163,32,14);
+    chm_add(dlg,2,IDC_PLAY_WAV_STOP2,L"BUTTON",CHM_TEXT("\u505c\u6b62","Stop"),WS_TABSTOP,190,163,32,14);
+    chm_heading(dlg,2,CHM_TEXT("\u6642\u8a08\u306e\u70b9\u6ec5","Clock blink"),184,55);
+    chm_add(dlg,2,IDC_CHECK_ENABLE_CHIME_BLINK,L"BUTTON",CHM_TEXT("\u57fa\u672c\u6642\u5831\u306e\u30bf\u30a4\u30df\u30f3\u30b0\u3067\u70b9\u6ec5","Blink with the main chime"),BS_AUTOCHECKBOX|WS_TABSTOP,13,200,155,11);
+    chm_add(dlg,2,IDC_EDIT_CHIME_BLINK,L"EDIT",L"3",ES_NUMBER|ES_AUTOHSCROLL|WS_TABSTOP,185,198,23,13);
+    chm_label(dlg,2,CHM_TEXT("\u56de","x"),212,201,10);
+    chm_add(dlg,2,CHM_STATUS,L"STATIC",L"",SS_LEFT,13,216,209,9);
+    chm_add(dlg,0,-1,L"STATIC",L"",SS_ETCHEDHORZ,8,231,214,1);
+    chm_label(dlg,0,CHM_TEXT("\u3053\u306e\u8a2d\u5b9a\u3067\u9cf4\u308b\u6642\u523b","Upcoming chimes"),8,235,214);
+    chm_add(dlg,0,CHM_NEXT,L"STATIC",L"",SS_LEFT,13,246,209,10);
+    chm_add(dlg,0,CHM_SUMMARY,L"STATIC",L"",SS_LEFT,13,257,209,9);
     for(i=0;i<24;++i){swprintf_s(text,_countof(text),L"%d",i);chm_item(dlg,IDC_EDIT_CHIME_START,text);swprintf_s(text,_countof(text),L"%d",i+1);chm_item(dlg,IDC_EDIT_CHIME_END,text);}
     chm_select(dlg,IDC_EDIT_CHIME_START,max(0,min(23,GetMyRegLong("Chime","ChimeHourStart",0))));
     value=GetMyRegLong("Chime","ChimeHourEnd",24);chm_select(dlg,IDC_EDIT_CHIME_END,max(1,min(24,value))-1);

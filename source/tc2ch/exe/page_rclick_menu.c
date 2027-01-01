@@ -466,6 +466,18 @@ static void rm_update_description(HWND hDlg, const char* mode)
     SetDlgItemTextUTF8Strict(hDlg, IDC_RM_DESCRIPTION, text);
 }
 
+/* Moves a control to a row given in dialog units, keeping its x position and size. */
+static void rm_set_row(HWND hDlg, int ctrlId, int yDlu)
+{
+    HWND h = GetDlgItem(hDlg, ctrlId);
+    RECT row = { 0, 0, 0, yDlu }, now;
+    if (!h) return;
+    MapDialogRect(hDlg, &row);
+    GetWindowRect(h, &now);
+    MapWindowPoints(NULL, hDlg, (POINT*)&now, 2);
+    if (now.top != row.bottom) SetWindowPos(h, NULL, now.left, row.bottom, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static void rm_apply_type_ui_state(HWND hDlg)
 {
     char mode[64];
@@ -523,6 +535,9 @@ static void rm_apply_type_ui_state(HWND hDlg)
     rm_set_visible_enabled(hDlg, IDC_RM_SPIN_ITEM_LABEL_UPDATE_SEC, showLabelUpdate);
 
     rm_set_alarm_extra_visible(hDlg, isAlarm);
+    /* Alarm items show their idle label on the row below the type; the shared label row follows it. */
+    rm_set_row(hDlg, IDC_RM_LBL_LABEL_FORMAT, (isAlarm ? 99 : 81) + 3);
+    rm_set_row(hDlg, IDC_RM_ITEM_LABEL_FORMAT, isAlarm ? 99 : 81);
 }
 
 static void rm_update_select_nav_buttons(HWND hDlg)

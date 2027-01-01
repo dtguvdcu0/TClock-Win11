@@ -471,6 +471,11 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         winrt::weak_ref<Controls::Panel> panel;
         Controls::Image image{nullptr};
         Media::Imaging::WriteableBitmap bitmap{nullptr};
+        // The frame's last pixel column, stretched over the hover plate left of the bell.
+        Controls::Canvas edgeHost{nullptr};
+        winrt::weak_ref<Controls::Panel> edgePanel;
+        Controls::Image edge{nullptr};
+        Media::Imaging::WriteableBitmap edgeBitmap{nullptr};
         HWND rectTarget = nullptr;
         UINT_PTR rect = 0;
         HWND heldTaskbar = nullptr;
@@ -645,6 +650,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             uint32_t index = 0;
             if (state.image && panel.Children().IndexOf(state.image, index)) panel.Children().RemoveAt(index);
         }
+        NativeDropEdge(state);
         state.panel = {};
     }
     // Shows TClock's composed clock frame in the shell clock panel, one image pixel per screen pixel.
@@ -670,6 +676,29 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             if (buffer.Capacity() < data.pixels.size()) return;
             memcpy(buffer.data(), data.pixels.data(), data.pixels.size());
             state.bitmap.Invalidate(); state.drawn = data.serial;
+            if (!state.edge) {
+                state.edge = Controls::Image();
+                state.edge.Stretch(Media::Stretch::Fill);
+                state.edge.IsHitTestVisible(false);
+                state.edge.Visibility(Visibility::Collapsed);
+                // A canvas takes no room in the shell panel and does not clip the strip.
+                state.edgeHost = Controls::Canvas();
+                state.edgeHost.Width(0); state.edgeHost.Height(0);
+                state.edgeHost.IsHitTestVisible(false);
+                state.edgeHost.HorizontalAlignment(HorizontalAlignment::Left);
+                state.edgeHost.VerticalAlignment(VerticalAlignment::Top);
+                state.edgeHost.Children().Append(state.edge);
+            }
+            if (!state.edgeBitmap || state.edgeBitmap.PixelHeight() != data.height) {
+                state.edgeBitmap = Media::Imaging::WriteableBitmap(1, data.height);
+                state.edge.Source(state.edgeBitmap);
+            }
+            auto column = state.edgeBitmap.PixelBuffer();
+            if (column.Capacity() >= static_cast<uint32_t>(data.height) * 4) {
+                for (LONG y = 0; y < data.height; ++y)
+                    memcpy(column.data() + y * 4, data.pixels.data() + (static_cast<size_t>(y) * data.width + data.width - 1) * 4, 4);
+                state.edgeBitmap.Invalidate();
+            }
         }
         auto root = panel.XamlRoot();
         double scale = root ? root.RasterizationScale() : 1.0;
@@ -686,6 +715,54 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         state.panel = winrt::make_weak(panel);
         NativeFit(slot, height);
         NativeCenter(slot, scale);
+        NativeEdge(slot, scale);
+    }
+    // The shell draws one hover plate behind the clock and the bell. The frame hides it up to
+    // its own right edge, which lies in the button padding: more of the plate shows left of the
+    // bell than right of it. The strip continues the frame up to the same distance from the bell.
+    void NativeEdge(int slot, double scale) {
+        auto& state = nativeSlots[slot];
+        auto& image = state.image; auto& edge = state.edge; auto& host = state.edgeHost;
+        if (!edge || !host) return;
+        auto button = NativeButton(image);
+        // The date/time panel clips to its own bounds, so the strip lives in the button's root grid.
+        Controls::Panel root{nullptr};
+        if (button && Media::VisualTreeHelper::GetChildrenCount(button) > 0)
+            root = Media::VisualTreeHelper::GetChild(button, 0).try_as<Controls::Panel>();
+        if (state.edgePanel.get() != root) {
+            NativeDropEdge(state);
+            if (root) { root.Children().Append(host); state.edgePanel = winrt::make_weak(root); }
+        }
+        if (!root) return;
+        double width = 0, left = 0, top = 0, area_right_log = 0, icon_log = 0;
+        if (button && image.IsLoaded() && image.ActualWidth() > 0 && button.ActualWidth() > 0) {
+            auto area = NativeArea(image, button);
+            auto origin = image.TransformToVisual(button).TransformPoint({0, 0});
+            area_right_log = area.right; icon_log = area.iconEnd;
+            if (area.iconEnd > 0) {
+                // The plate ends one unit inside the button.
+                double gap = (std::max)(0.0, button.ActualWidth() - area.iconEnd - 1);
+                left = origin.X + image.ActualWidth(); top = origin.Y;
+                width = std::floor((area.right - gap - left) * scale + 0.01) / scale;
+            }
+        }
+        if (!(width > 0.01) || width > 16) {
+            if (edge.Visibility() != Visibility::Collapsed) edge.Visibility(Visibility::Collapsed);
+            return;
+        }
+        auto differs = [](double a, double b) { return !(std::abs(a - b) < 0.01); };
+        double height = image.ActualHeight();
+        if (differs(edge.Width(), width) || differs(edge.Height(), height)) {
+            edge.Width(width); edge.Height(height);
+            log.Write(L"native-edge\tslot=%d\twidth=%.1f\tleft=%.1f\tarea=%.1f\tbutton=%.1f\ticon=%.1f\r\n",
+                slot, width, left, area_right_log, button.ActualWidth(), icon_log);
+        }
+        if (edge.Visibility() != Visibility::Visible) edge.Visibility(Visibility::Visible);
+        if (!host.IsLoaded()) return;
+        auto own = host.TransformToVisual(button).TransformPoint({0, 0});
+        double x = std::round((left - own.X) * scale) / scale, y = std::round((top - own.Y) * scale) / scale;
+        if (differs(Controls::Canvas::GetLeft(edge), x)) Controls::Canvas::SetLeft(edge, x);
+        if (differs(Controls::Canvas::GetTop(edge), y)) Controls::Canvas::SetTop(edge, y);
     }
     // The shell panel sits inside the button padding. The image is moved, without
     // changing the layout, to the centre of the clock area on whole physical pixels.
@@ -712,6 +789,13 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             log.Write(L"native-center\tslot=%d\tbase=%.1f,%.1f\tbutton=%.1fx%.1f\timage=%.1fx%.1f\tshift=%.1f,%.1f\r\n",
                 slot, baseX, baseY, button.ActualWidth(), button.ActualHeight(), image.ActualWidth(), image.ActualHeight(), x, y);
         }
+    }
+    void NativeDropEdge(NativeSlot& state) {
+        if (auto panel = state.edgePanel.get()) {
+            uint32_t index = 0;
+            if (state.edgeHost && panel.Children().IndexOf(state.edgeHost, index)) panel.Children().RemoveAt(index);
+        }
+        state.edgePanel = {};
     }
     // The shell clock button that holds the given element.
     static FrameworkElement NativeButton(FrameworkElement const& block) {
@@ -742,7 +826,8 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
     // The button also holds the notification bell: beside the clock on a horizontal
     // taskbar, below it on a side taskbar. The bell stays with the shell, so TClock
     // neither covers it nor takes its clicks.
-    struct NativeSpan { double left, top, right, bottom; };
+    // iconEnd: the far edge of an icon at the right of the clock, or -1.
+    struct NativeSpan { double left, top, right, bottom, iconEnd = -1; };
     static NativeSpan NativeArea(FrameworkElement const& block, FrameworkElement const& button) {
         NativeSpan area{0, 0, button.ActualWidth(), button.ActualHeight()};
         FrameworkElement own{nullptr};
@@ -762,7 +847,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
                     double right = point.X + icon.ActualWidth(), bottom = point.Y + icon.ActualHeight();
                     double x = (point.X + right) / 2 - ownX, y = (point.Y + bottom) / 2 - ownY;
                     if (std::abs(x) >= std::abs(y)) {
-                        if (x > 0) area.right = (std::min)(area.right, static_cast<double>(point.X));
+                        if (x > 0) { area.right = (std::min)(area.right, static_cast<double>(point.X)); area.iconEnd = (std::max)(area.iconEnd, right); }
                         else area.left = (std::max)(area.left, right);
                     } else if (y > 0) area.bottom = (std::min)(area.bottom, static_cast<double>(point.Y));
                     else area.top = (std::max)(area.top, bottom);
@@ -860,7 +945,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
             if (auto parent = Media::VisualTreeHelper::GetParent(found[0])) panel = parent.try_as<Controls::Panel>();
         }
         if (clear || !panel || state.panel.get() != panel) NativeDetach(state);
-        if (clear) { state.image = nullptr; state.bitmap = nullptr; state.drawn = 0; }
+        if (clear) { NativeDropEdge(state); state.image = nullptr; state.bitmap = nullptr; state.edge = nullptr; state.edgeHost = nullptr; state.edgeBitmap = nullptr; state.drawn = 0; }
         if (clear || !found[0] || !found[1] || !panel) {
             NativePublish(slot, nullptr, bridge);
             if (slot && taskbar && !IsWindow(taskbar)) NativeForget(slot, taskbar);

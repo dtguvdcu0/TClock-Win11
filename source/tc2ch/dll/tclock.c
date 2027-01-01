@@ -2056,6 +2056,13 @@ static void wui_push_frame(TC_DISPLAY_BACKEND_RENDER_STATE* state)
             const BYTE* pixels=ext_pack_frame(&source);
             if(pixels){state->layerPixels=pixels;state->layerWidth=source.right-source.left;
                 state->layerHeight=(bmi_MainClock.bmiHeader.biHeight>0?1:-1)*(source.bottom-source.top);}
+            /* The text was laid out on the whole frame: a slot at the left or top would push it out of the crop. */
+            if(pixels && (source.left || source.top)){
+                if(state->contentVersion==1)OffsetRect(&state->contentRect,-source.left,-source.top);
+                for(DWORD i=0;i<state->runCount && i<TC_WUI_MAX_RUNS;++i){
+                    state->runs[i].x-=source.left;state->runs[i].y-=source.top;state->runBaselines[i]-=source.top;
+                }
+            }
         }
 	}
 	if (g_wuiUpdateState && g_wuiDll) {
@@ -9176,6 +9183,14 @@ static const BYTE* ext_pack_frame(const RECT* source)
     return g_extPackedFrame;
 }
 
+/* The host refuses a slot left or above the window. A window smaller than the frame (the shell button
+   while the extended display floats) would give one, and the re-dock would never be reported back. */
+static void ext_keep_slot(RECT* bounds, RECT* slot)
+{
+    int dx = slot->left<0 ? -slot->left : 0, dy = slot->top<0 ? -slot->top : 0;
+    if (dx || dy) { OffsetRect(bounds,dx,dy); OffsetRect(slot,dx,dy); }
+}
+
 static BOOL ext_publish_hosts(const RECT* slot)
 {
     EXT_DETACH_PACKET packet = {0};
@@ -9209,6 +9224,7 @@ static BOOL ext_publish_hosts(const RECT* slot)
             if (GetClientRect(hwndClockMain,&client)) {
                 int dx=(client.right-widthMainClockFrame)/2, dy=(client.bottom-heightMainClockFrame)/2;
                 OffsetRect(&home->bounds,dx,dy); OffsetRect(&home->slot,dx,dy);
+                ext_keep_slot(&home->bounds,&home->slot);
             }
         }
         for(int i=0;i<MAX_SUBSCREEN && packet.count<EXT_DETACH_MAX;++i){
@@ -9232,7 +9248,7 @@ static BOOL ext_publish_hosts(const RECT* slot)
             if(bWin11Sub && bWin11NativeClockMod){
                 UINT_PTR native=(UINT_PTR)GetPropW(hwndClockSubClk[i],WUI_TASKBAR_NATIVE_SIZE_PROPERTY);
                 int dx=(client.right-(int)(native&0xFFFF))/2,dy=(client.bottom-(int)((native>>16)&0xFFFF))/2;
-                if(native){OffsetRect(&sub->bounds,dx,dy);OffsetRect(&sub->slot,dx,dy);}
+                if(native){OffsetRect(&sub->bounds,dx,dy);OffsetRect(&sub->slot,dx,dy);ext_keep_slot(&sub->bounds,&sub->slot);}
             }
         }
     }

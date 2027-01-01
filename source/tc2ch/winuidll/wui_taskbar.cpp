@@ -475,6 +475,12 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         UINT_PTR rect = 0;
         HWND heldTaskbar = nullptr;
         unsigned long long held = 0;
+        // Side taskbar: the shell clock button whose minimum height carries the frame height.
+        winrt::weak_ref<FrameworkElement> tall;
+        LocalLease tallHeight;
+        // Side taskbar: the shell row that holds the clock and the bell, stacked while we draw.
+        winrt::weak_ref<Controls::StackPanel> row;
+        LocalLease rowOrientation;
     };
     bool nativeMode = false;
     NativeChannel* nativeChannel = nullptr;
@@ -553,7 +559,88 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         block.visibility.Write(element, UIElement::VisibilityProperty(),
             winrt::box_value(Visibility::Collapsed), block.visibility.owned && !ours);
     }
+    // A wide side taskbar shows the notification bell beside the clock, in a centred row.
+    // The clock frame is as wide as the taskbar, so the bell is moved below the clock: the
+    // row is stacked vertically while the frame is shown. A row that is not a stack panel
+    // stays as it is.
+    void NativeStack(NativeSlot& state, FrameworkElement const& button) {
+        if (state.row.get()) return;
+        FrameworkElement own{nullptr};
+        DependencyObject child = state.image;
+        for (int depth = 0; depth < 16 && child && child != button; ++depth) {
+            auto parent = Media::VisualTreeHelper::GetParent(child);
+            if (!parent) break;
+            auto element = parent.try_as<FrameworkElement>();
+            if (own && element) {
+                bool beside = false;
+                auto self = child.try_as<FrameworkElement>();
+                for (int i = 0, count = Media::VisualTreeHelper::GetChildrenCount(parent); self && i < count; ++i) {
+                    auto sibling = Media::VisualTreeHelper::GetChild(parent, i);
+                    if (sibling == child) continue;
+                    auto icon = NativeIcon(sibling);
+                    if (!icon) continue;
+                    auto point = icon.TransformToVisual(self).TransformPoint({0, 0});
+                    double x = point.X + icon.ActualWidth() / 2 - self.ActualWidth() / 2;
+                    double y = point.Y + icon.ActualHeight() / 2 - self.ActualHeight() / 2;
+                    if (std::abs(x) >= std::abs(y)) beside = true;
+                }
+                if (auto stack = beside ? element.try_as<Controls::StackPanel>() : nullptr) {
+                    state.rowOrientation.Write(stack, Controls::StackPanel::OrientationProperty(),
+                        winrt::box_value(Controls::Orientation::Vertical));
+                    state.row = winrt::make_weak(stack);
+                    log.Write(L"native-stack\tchildren=%d\r\n", static_cast<int>(stack.Children().Size()));
+                    break;
+                }
+                if (beside) break;
+            } else if (element && winrt::get_class_name(element) == L"SystemTray.IconView") own = element;
+            child = parent;
+        }
+    }
+    // On a side taskbar the shell gives the clock button a fixed height, so a taller clock
+    // frame (more text lines, the extended display) would spill over the neighbouring items.
+    // The button is asked for the frame height plus whatever it holds besides the clock
+    // (the notification bell). A horizontal taskbar needs nothing: the frame has its height.
+    void NativeFit(int slot, double height) {
+        auto& state = nativeSlots[slot];
+        auto button = state.image ? NativeButton(state.image) : nullptr;
+        auto root = button ? button.XamlRoot() : nullptr;
+        bool side = root && root.Size().Height > root.Size().Width;
+        auto held = state.tall.get();
+        if (held && (held != button || !side)) {
+            state.tallHeight.Restore(held, FrameworkElement::MinHeightProperty());
+            state.tall = {}; held = nullptr;
+        }
+        if (auto row = state.row.get(); row && (!button || !side)) {
+            state.rowOrientation.Restore(row, Controls::StackPanel::OrientationProperty());
+            state.row = {};
+        }
+        if (!button || !side || !state.image.IsLoaded() || button.ActualHeight() <= 0) {
+            return;
+        }
+        NativeStack(state, button);
+        auto area = NativeArea(state.image, button);
+        double extra = (std::max)(0.0, button.ActualHeight() - (area.bottom - area.top));
+        double wanted = std::ceil(height + extra);
+        if (auto row = state.row.get()) {
+            // Stacked row: a stack gives each item its own height (the shell pads the clock
+            // item), so the arranged heights add up to what the button must hold.
+            double stacked = row.Padding().Top + row.Padding().Bottom;
+            for (auto const& item : row.Children())
+                if (auto element = item.try_as<FrameworkElement>())
+                    stacked += element.ActualHeight() + element.Margin().Top + element.Margin().Bottom;
+            wanted = (std::max)(wanted, std::ceil(stacked));
+        }
+        if (held && std::abs(button.MinHeight() - wanted) < 0.01) return;
+        state.tallHeight.Write(button, FrameworkElement::MinHeightProperty(), winrt::box_value(wanted));
+        state.tall = winrt::make_weak(button);
+        log.Write(L"native-fit\tslot=%d\tbutton=%.1f\tarea=%.1f\textra=%.1f\tmin=%.1f\r\n",
+            slot, button.ActualHeight(), area.bottom - area.top, extra, wanted);
+    }
     void NativeDetach(NativeSlot& state) {
+        if (auto held = state.tall.get()) state.tallHeight.Restore(held, FrameworkElement::MinHeightProperty());
+        state.tall = {}; state.tallHeight = LocalLease{};
+        if (auto row = state.row.get()) state.rowOrientation.Restore(row, Controls::StackPanel::OrientationProperty());
+        state.row = {}; state.rowOrientation = LocalLease{};
         if (auto panel = state.panel.get()) {
             uint32_t index = 0;
             if (state.image && panel.Children().IndexOf(state.image, index)) panel.Children().RemoveAt(index);
@@ -597,6 +684,7 @@ class Taskbar final : public IObjectWithSite, public IVisualTreeServiceCallback2
         uint32_t index = 0;
         if (!panel.Children().IndexOf(state.image, index)) panel.Children().Append(state.image);
         state.panel = winrt::make_weak(panel);
+        NativeFit(slot, height);
         NativeCenter(slot, scale);
     }
     // The shell panel sits inside the button padding. The image is moved, without

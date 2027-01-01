@@ -1370,6 +1370,8 @@ static const char* tc_menu_default_label_for_action(const char* action)
 	if (_stricmp(action, "cmd") == 0) return MyStringUTF8(IDS_CMD);
 	if (_stricmp(action, "alarm_clock") == 0) return MyStringUTF8(IDS_ALARM_CLOCK);
 	if (_stricmp(action, "pullback") == 0) return MyStringUTF8(IDS_PULLBACK);
+	if (_stricmp(action, "show_desktop") == 0) return MyStringUTF8(IDS_SHOW_DESKTOP);
+	if (_stricmp(action, "restart_explorer") == 0) return MyStringUTF8(IDS_RESTART_EXPLORER);
 	if (_stricmp(action, "control_panel") == 0) return MyStringUTF8(IDS_CONTROLPNL);
 	if (_stricmp(action, "power_options") == 0) return MyStringUTF8(IDS_POWERPNL);
 	if (_stricmp(action, "network_connections") == 0) return MyStringUTF8(IDS_NETWORKPNL);
@@ -1395,6 +1397,8 @@ static BOOL tc_menu_action_to_command(const char* action, UINT* outId)
 	if (_stricmp(action, "cmd") == 0) { *outId = IDC_CMD; return TRUE; }
 	if (_stricmp(action, "alarm_clock") == 0) { *outId = IDC_ALARM_CLOCK; return TRUE; }
 	if (_stricmp(action, "pullback") == 0) { *outId = IDC_PULLBACK; return TRUE; }
+	if (_stricmp(action, "show_desktop") == 0) { *outId = IDC_SHOW_DESKTOP; return TRUE; }
+	if (_stricmp(action, "restart_explorer") == 0) { *outId = IDC_RESTART_EXPLORER; return TRUE; }
 	if (_stricmp(action, "control_panel") == 0) { *outId = IDC_CONTROLPNL; return TRUE; }
 	if (_stricmp(action, "power_options") == 0) { *outId = IDC_POWERPNL; return TRUE; }
 	if (_stricmp(action, "network_connections") == 0) { *outId = IDC_NETWORKPNL; return TRUE; }
@@ -2804,6 +2808,19 @@ void OnTClockCommand(HWND hwnd, WORD wID, WORD wCode)
 			SetWindowPos(GetActiveWindow(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 			return;
 		}
+
+		case IDC_SHOW_DESKTOP:
+			/* The shell's own "Show desktop" object: a second call brings the windows back. */
+			ShellExecuteW(NULL, L"open", L"explorer.exe", L"shell:::{3080F90D-D7AD-11D9-BD98-0000947B0257}", NULL, SW_SHOWNORMAL);
+			return;
+
+		case IDC_RESTART_EXPLORER:
+			/* TClock follows the new taskbar through the usual taskbar-restart handling. */
+			if (b_NormalLog) WriteNormalLog("Restart Explorer from a TClock action.");
+			ShellExecuteW(NULL, L"open", L"taskkill.exe", L"/F /IM explorer.exe", NULL, SW_HIDE);
+			Sleep(1200);
+			ShellExecuteW(NULL, L"open", L"explorer.exe", NULL, NULL, SW_SHOWDEFAULT);
+			return;
 
 		case IDC_PULLBACK:
 		{

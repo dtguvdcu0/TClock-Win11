@@ -1327,6 +1327,14 @@ void ExecuteMouseFunction(HWND hwnd, LONG fnc, int btn, int clk)
 			PostMessageW(hwnd, WM_COMMAND, IDC_TCYC_OPEN, 0);
 			break;
 
+		case MOUSEFUNC_SHOW_DESKTOP:
+			PostMessageW(hwnd, WM_COMMAND, IDC_SHOW_DESKTOP, 0);
+			break;
+
+		case MOUSEFUNC_RESTART_EXPLORER:
+			PostMessageW(hwnd, WM_COMMAND, IDC_RESTART_EXPLORER, 0);
+			break;
+
 		case MOUSEFUNC_CONTROLDATE:
 			PostMessageW(hwnd, WM_COMMAND, IDC_CONTROLDATE, 0);
 			break;

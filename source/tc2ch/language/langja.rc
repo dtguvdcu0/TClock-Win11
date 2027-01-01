@@ -2071,6 +2071,8 @@ BEGIN
     IDS_BM_THRESHOLD        "閾値"
     IDS_PROP_KEYWORDS       "ネットワーク"
     IDS_PULLBACK            "画面外ウィンドウを戻す"
+    IDS_SHOW_DESKTOP        "デスクトップを表示"
+    IDS_RESTART_EXPLORER    "エクスプローラーを再起動"
 END
 
 STRINGTABLE
@@ -2083,6 +2085,8 @@ BEGIN
     IDS_BM_THRESHOLD_ENG    "Threshold"
     IDS_PROP_KEYWORDS_ENG   "Keywords"
     IDS_PULLBACK_ENG        "Pull back unaccessible windows"
+    IDS_SHOW_DESKTOP_ENG    "Show desktop"
+    IDS_RESTART_EXPLORER_ENG "Restart Explorer"
     IDS_TCLOCKMENU_ENG      "TClock Menu"
     IDS_TCAP_CAPTURE_ENG    "TCapture Capture (Default)"
     IDS_TCAP_SETTING_ENG    "TCapture Settings"

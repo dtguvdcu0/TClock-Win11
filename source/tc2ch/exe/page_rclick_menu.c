@@ -101,6 +101,8 @@ static int rm_combo_find_text(HWND hDlg, int id, const char* text)
     return 0;
 }
 
+/* Actions built into TClock; plugin actions follow them in the list. */
+#define RM_FIXED_ACTIONS 21
 static const char* rm_action_key_from_index(int idx);
 static int rm_action_index_from_key(const char* key);
 
@@ -224,6 +226,8 @@ static const char* rm_default_label_for_action(const char* action)
     if (lstrcmpi(action, "cmd") == 0) return MyStringUTF8(IDS_CMD);
     if (lstrcmpi(action, "alarm_clock") == 0) return MyStringUTF8(IDS_ALARM_CLOCK);
     if (lstrcmpi(action, "pullback") == 0) return MyStringUTF8(IDS_PULLBACK);
+    if (lstrcmpi(action, "show_desktop") == 0) return MyStringUTF8(IDS_SHOW_DESKTOP);
+    if (lstrcmpi(action, "restart_explorer") == 0) return MyStringUTF8(IDS_RESTART_EXPLORER);
     if (lstrcmpi(action, "control_panel") == 0) return MyStringUTF8(IDS_CONTROLPNL);
     if (lstrcmpi(action, "power_options") == 0) return MyStringUTF8(IDS_POWERPNL);
     if (lstrcmpi(action, "network_connections") == 0) return MyStringUTF8(IDS_NETWORKPNL);
@@ -244,8 +248,8 @@ static const char* rm_default_label_for_action(const char* action)
 
 static const char* rm_action_key_from_index(int idx)
 {
-    if (idx >= 19) {
-        int index = idx - 19;
+    if (idx >= RM_FIXED_ACTIONS) {
+        int index = idx - RM_FIXED_ACTIONS;
         return index < g_rm_action_count && g_rm_action_keys ? g_rm_action_keys[index] : "";
     }
     switch (idx) {
@@ -268,13 +272,15 @@ static const char* rm_action_key_from_index(int idx)
     case 16: return "tcycle_open";
     case 17: return "remove_drive_dynamic";
     case 18: return "tcapture_capture";
+    case 19: return "show_desktop";
+    case 20: return "restart_explorer";
     default: return "taskmgr";
     }
 }
 
 static int rm_action_index_from_key(const char* key)
 {
-    int i, count = 19 + g_rm_action_count;
+    int i, count = RM_FIXED_ACTIONS + g_rm_action_count;
     if (!key || !key[0]) return -1;
     for (i = 0; i < count; ++i) {
         if (lstrcmpi(key, rm_action_key_from_index(i)) == 0) return i;
@@ -286,7 +292,7 @@ static void rm_fill_builtin_action_combo(HWND hDlg)
 {
     int i, total, exeCount = preg_count_actions(), dllCount = pact_count();
     char (*keys)[128] = NULL;
-    if (exeCount < 0 || dllCount < 0 || dllCount > INT_MAX - 19 - exeCount) return;
+    if (exeCount < 0 || dllCount < 0 || dllCount > INT_MAX - RM_FIXED_ACTIONS - exeCount) return;
     total = dllCount + exeCount;
     if ((SIZE_T)total > (SIZE_T)-1 / sizeof(*keys)) return;
     if (total) {
@@ -296,7 +302,7 @@ static void rm_fill_builtin_action_combo(HWND hDlg)
     CBResetContent(hDlg, IDC_RM_ITEM_ACTION);
     if (g_rm_action_keys) HeapFree(GetProcessHeap(), 0, g_rm_action_keys);
     g_rm_action_keys = keys;g_rm_action_count = 0;
-    for (i = 0; i < 19; ++i) {
+    for (i = 0; i < RM_FIXED_ACTIONS; ++i) {
         int function = i == 13 ? MOUSEFUNC_TCARD_OPEN : i == 14 ? MOUSEFUNC_TCALENDAR_OPEN :
             (i == 15 || i == 18) ? MOUSEFUNC_TCAPTURE_SETTINGS : i == 16 ? MOUSEFUNC_TCYCLE_OPEN : MOUSEFUNC_NONE;
         int row;
@@ -312,7 +318,7 @@ static void rm_fill_builtin_action_combo(HWND hDlg)
         row = CBAddStringUTF8Compat(hDlg, IDC_RM_ITEM_ACTION, label);
         if (row >= 0) {
             lstrcpyn(g_rm_action_keys[g_rm_action_count], key, (int)sizeof(g_rm_action_keys[0]));
-            CBSetItemData(hDlg, IDC_RM_ITEM_ACTION, row, 19 + g_rm_action_count++);
+            CBSetItemData(hDlg, IDC_RM_ITEM_ACTION, row, RM_FIXED_ACTIONS + g_rm_action_count++);
         }
     }
     for (i = 0; i < exeCount; ++i) {
@@ -323,7 +329,7 @@ static void rm_fill_builtin_action_combo(HWND hDlg)
         row = CBAddStringUTF8Compat(hDlg, IDC_RM_ITEM_ACTION, label);
         if (row >= 0) {
             lstrcpyn(g_rm_action_keys[g_rm_action_count], key, (int)sizeof(g_rm_action_keys[0]));
-            CBSetItemData(hDlg, IDC_RM_ITEM_ACTION, row, 19 + g_rm_action_count++);
+            CBSetItemData(hDlg, IDC_RM_ITEM_ACTION, row, RM_FIXED_ACTIONS + g_rm_action_count++);
         }
     }
 }

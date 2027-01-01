@@ -167,6 +167,10 @@ int r_strcmp(const char* d, const char* s);
 #define MOUSEFUNC_TIMESYNC 216
 #define MOUSEFUNC_TCYCLE_OPEN 217
 #define IDC_TCYC_OPEN 45992
+#define MOUSEFUNC_SHOW_DESKTOP 218
+#define MOUSEFUNC_RESTART_EXPLORER 219
+#define IDC_SHOW_DESKTOP 45985
+#define IDC_RESTART_EXPLORER 45986
 /* New actions belong in both mouse and builtin lists; plugin eligibility is shared. */
 BOOL act_is_installed(int function);
 BOOL act_is_available(HWND dialog, int function);

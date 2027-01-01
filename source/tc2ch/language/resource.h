@@ -191,6 +191,8 @@
 #define IDS_TCAL_OPEN                   259
 #define IDS_TCYC_OPEN                   260
 #define IDS_TCARD_OPEN                  261
+#define IDS_SHOW_DESKTOP                262
+#define IDS_RESTART_EXPLORER            263
 #define IDC_DATETIME_Win10              406
 #define IDC_DATETIME                    408
 #define IDC_CONTROLDATE                 409
@@ -586,6 +588,8 @@
 #define IDS_TCAL_OPEN_ENG               1259
 #define IDS_TCYC_OPEN_ENG               1260
 #define IDS_TCARD_OPEN_ENG              1261
+#define IDS_SHOW_DESKTOP_ENG            1262
+#define IDS_RESTART_EXPLORER_ENG        1263
 #define IDC_DROPFILES                   1401
 #define IDC_LABDROPFILESAPP             1402
 #define IDC_DROPFILESAPP                1403

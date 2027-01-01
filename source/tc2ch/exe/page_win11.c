@@ -849,6 +849,8 @@ static void w11_enable_clock(void)
 		WritePolicyDword("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "ShowSystrayDateTimeValueName", 1);
 }
 
+static int g_w11SideChoice = -1;
+
 /* Only the buttons that change the current state are enabled. The native clock
    mod is active only while the shell clock is shown. */
 static void w11_show_native(HWND hDlg)
@@ -859,6 +861,20 @@ static void w11_show_native(HWND hDlg)
 	EnableDlgItem(hDlg, IDC_WIN11_SHOW_NATIVE_CLOCK, b_exe_Win11Main && hidden);
 	EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_ON, b_exe_Win11Main && !active);
 	EnableDlgItem(hDlg, IDC_WIN11_NATIVE_MOD_OFF, b_exe_Win11Main && active);
+	/* The native clock mod draws in the shell clock's place, which is at the bottom of a side taskbar.
+	   The choice is only shown as Bottom: a disabled control is not saved. */
+	if (b_exe_Win11Main) {
+		HWND side = GetDlgItem(hDlg, IDC_WIN11_SIDE_POSITION);
+		BOOL shown = IsWindowEnabled(side);
+		if (active && shown) {
+			g_w11SideChoice = (int)SendMessageW(side, CB_GETCURSEL, 0, 0);
+			SendMessageW(side, CB_SETCURSEL, 1, 0);
+		} else if (!active && !shown) {
+			SendMessageW(side, CB_SETCURSEL,
+				g_w11SideChoice >= 0 ? g_w11SideChoice : (GetMyRegLong("Win11", "SideClockBottom", 0) == 1), 0);
+		}
+		EnableWindow(side, !active);
+	}
 }
 
 INT_PTR CALLBACK PageWin11Proc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
